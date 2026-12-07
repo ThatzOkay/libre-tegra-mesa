@@ -24,27 +24,41 @@
 #include <fcntl.h>
 
 #include "util/os_file.h"
-#include "util/u_debug.h"
+#include "util/u_screen.h"
 
-#include "tegra/tegra_screen.h"
+#ifdef GALLIUM_GRATE
+#include "grate/grate_device.h"
+#include "grate/grate_screen.h"
+#endif
+#include "tegra_drm_public.h"
 
-struct pipe_screen *tegra_drm_screen_create(int fd);
+static struct pipe_screen *
+tegra_or_grate_screen_create(int fd, const struct pipe_screen_config *config,
+                             struct renderonly *ro) {
+   struct pipe_screen *screen = NULL;
+   bool is_grate = false;
 
-struct pipe_screen *tegra_drm_screen_create(int fd)
-{
-   struct pipe_screen *screen;
+#ifdef GALLIUM_GRATE
+   is_grate = drm_tegra_get_soc_id() != DRM_TEGRA_SOC_UNKNOWN
+      && drm_tegra_get_soc_id() != DRM_TEGRA_SOC_INVALID;
 
-   /*
-    * NOTE: There are reportedly issues with reusing the file descriptor
-    * as-is related to Xinerama. Duplicate it to side-step any issues.
-    */
-   fd = os_dupfd_cloexec(fd);
-   if (fd < 0)
-      return NULL;
+   if (is_grate) {
+      screen = grate_screen_create(fd);
+   }
+#endif
 
-   screen = tegra_screen_create(fd);
-   if (!screen)
-      close(fd);
+#ifdef GALLIUM_TEGRA
+   if (!is_grate) {
+      screen = tegra_screen_create(fd);
+   }
+#endif
 
    return screen;
+}
+
+struct pipe_screen *
+tegra_drm_screen_create(int fd, const struct pipe_screen_config *config)
+{
+   return u_pipe_screen_lookup_or_create(os_dupfd_cloexec(fd), config, NULL,
+                                         tegra_or_grate_screen_create);
 }

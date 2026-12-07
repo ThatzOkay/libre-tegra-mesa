@@ -378,7 +378,7 @@ DRM_DRIVER_DESCRIPTOR(etnaviv, NULL, 0)
 DRM_DRIVER_DESCRIPTOR_STUB(etnaviv)
 #endif
 
-#ifdef GALLIUM_TEGRA
+#if defined(GALLIUM_TEGRA) || defined(GALLIUM_GRATE)
 #include "tegra/drm/tegra_drm_public.h"
 
 static struct pipe_screen *
@@ -386,7 +386,7 @@ pipe_tegra_create_screen(int fd, const struct pipe_screen_config *config)
 {
    struct pipe_screen *screen;
 
-   screen = tegra_drm_screen_create(fd);
+   screen = tegra_drm_screen_create(fd, config);
 
    return screen ? debug_screen_wrap(screen) : NULL;
 }
