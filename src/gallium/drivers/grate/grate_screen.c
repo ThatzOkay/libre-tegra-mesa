@@ -412,15 +412,6 @@ grate_screen_is_format_supported(struct pipe_screen *pscreen,
        (usage & PIPE_BIND_SAMPLER_VIEW))
       return false;
 
-   /* RGBA storage is needed for sampler uploads.  Advertising it as a render
-    * target also enables Mesa's GPU readback conversion path, which this
-    * driver cannot yet execute (fragment uniforms and blits are incomplete).
-    */
-   if ((usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SCANOUT)) &&
-       (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-        format == PIPE_FORMAT_R8G8B8X8_UNORM))
-      return false;
-
    /* R8 maps to the L8 surface format for sampling only (see grate_pixel_format). */
    if (format == PIPE_FORMAT_R8_UNORM &&
        (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |

@@ -532,6 +532,60 @@ grate_blit_flip_2d(struct grate_context *context,
    return true;
 }
 
+/* A blit between two formats, converted by the CPU (util_format_translate_3d
+ * handles the channel order and the X8 alpha). Only an unscaled, unflipped,
+ * unscissored copy of all channels qualifies, as with the 2D copy below. The
+ * mappings wait for the GPU. */
+static void
+grate_blit_convert_cpu(const struct pipe_blit_info *info,
+                       struct grate_resource *src, struct grate_resource *dst)
+{
+   const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+   void *src_map, *dst_map;
+
+   if (src->tiled || dst->tiled || info->scissor_enable ||
+       info->mask != PIPE_MASK_RGBA || sb->width != db->width ||
+       sb->height != db->height || sb->x < 0 || sb->y < 0 || db->x < 0 ||
+       db->y < 0 ||
+       sb->x + sb->width > (int)u_minify(info->src.resource->width0,
+                                         info->src.level) ||
+       sb->y + sb->height > (int)u_minify(info->src.resource->height0,
+                                          info->src.level) ||
+       db->x + db->width > (int)u_minify(info->dst.resource->width0,
+                                         info->dst.level) ||
+       db->y + db->height > (int)u_minify(info->dst.resource->height0,
+                                          info->dst.level) ||
+       info->src.level > info->src.resource->last_level ||
+       info->dst.level > info->dst.resource->last_level) {
+      grate_unimplemented();
+      return;
+   }
+
+   if (grate_bo_map(src->bo, &src_map))
+      return;
+   if (dst->bo != src->bo && grate_bo_map(dst->bo, &dst_map)) {
+      grate_bo_unmap(src->bo);
+      return;
+   }
+   if (dst->bo == src->bo)
+      dst_map = src_map;
+
+   unsigned spitch = src->level_pitch[info->src.level];
+   unsigned dpitch = dst->level_pitch[info->dst.level];
+   util_format_translate_3d(
+      info->dst.format,
+      (uint8_t *)dst_map + dst->level_offset[info->dst.level], dpitch,
+      dpitch * dst->level_height[info->dst.level], db->x, db->y, db->z,
+      info->src.format,
+      (uint8_t *)src_map + src->level_offset[info->src.level], spitch,
+      spitch * src->level_height[info->src.level], sb->x, sb->y, sb->z,
+      db->width, db->height, MAX2(1, db->depth));
+
+   grate_bo_unmap(src->bo);
+   if (dst->bo != src->bo)
+      grate_bo_unmap(dst->bo);
+}
+
 static void
 grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
 {
@@ -584,6 +638,14 @@ grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
        info->dst.box.width < 0 || info->dst.box.height < 0) {
       if (!grate_blit_flip_2d(context, info, src, dst))
          grate_unimplemented(); /* TODO: flip on the 3D engine or the CPU */
+      return;
+   }
+
+   /* The 2D engine copies bytes. A blit between different formats (Mesa's
+    * readback into a staging texture, a copy between RGBA and BGRA targets)
+    * needs a conversion: do it with the CPU. */
+   if (info->src.format != info->dst.format) {
+      grate_blit_convert_cpu(info, src, dst);
       return;
    }
 
