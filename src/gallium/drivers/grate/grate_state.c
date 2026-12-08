@@ -19,6 +19,7 @@
 #include "grate_resource.h"
 #include "grate_state.h"
 #include "fp/blend.h"
+#include "pipe/p_shader_tokens.h"
 
 #include "host1x01_hardware.h"
 
@@ -1381,9 +1382,33 @@ emit_line_width(struct grate_context *context, uint32_t **ptrp)
    GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(width * 0.5f));
 }
 
+/* Points take their size from the vertex export of gl_PointSize (its x),
+ * or are one pixel wide when the vertex program does not write it. */
+static void
+emit_point_size(struct grate_context *context, uint32_t **ptrp)
+{
+   const uint16_t key = GRATE_LINK_KEY(TGSI_SEMANTIC_PSIZE, 0);
+   uint32_t param = 0x00000105; /* the draw setup's fixed size */
+
+   for (unsigned i = 0; i < GRATE_VP_MAX_EXPORTS; i++) {
+      if (context->vshader->export_key[i] == key) {
+         param = TGR3D_SU_POINT_PARAM_VTX_OFFS(i) |
+                 TGR3D_SU_POINT_PARAM_ATTR_COMP(TGR3D_ATTR_COMP_X) |
+                 TGR3D_SU_POINT_PARAM_POINT_SIZE_MODE(
+                    TGR3D_POINT_SIZE_MODE_PSIZE);
+         break;
+      }
+   }
+
+   GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_POINT_PARAM, 2));
+   GRATE_PUSHBUF_WORD(*ptrp, param);
+   GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(0.5f)); /* SU_POINT_WIDTH_2 */
+}
+
 void
 grate_emit_state(struct grate_context *context, uint32_t **ptrp)
 {
+   emit_point_size(context, ptrp);
    emit_render_targets(context, ptrp);
    emit_line_width(context, ptrp);
    emit_viewport(context, ptrp);
