@@ -1682,6 +1682,13 @@ emit_tgsi_input(struct grate_fp_shader *fp, const struct tgsi_full_declaration *
 
    uint32_t src = LINK_SRC(decl->Range.First + 1) | (decl->Range.First << 9);
    uint32_t dst = 0;
+   const uint16_t key = decl->Declaration.Semantic
+                           ? GRATE_LINK_KEY(decl->Semantic.Name,
+                                            decl->Semantic.Index)
+                           : GRATE_LINK_KEY_NONE;
+
+   if (decl->Range.First < ARRAY_SIZE(fp->input_key))
+      fp->input_key[decl->Range.First] = key;
    for (int i = 0; i < 4; ++i)
       dst |= LINK_DST(i, i, LINK_DST_FP20);
 
@@ -1699,12 +1706,14 @@ emit_tgsi_input(struct grate_fp_shader *fp, const struct tgsi_full_declaration *
        !(getenv("GRATE_INDST") && fp->info.num_inputs == 0)) {
       dst = LINK_DST(0, 0, LINK_DST_FP20) | LINK_DST(1, 1, LINK_DST_FP20);
       fp->info.dup_inputs[fp->info.num_dup_inputs].src = src;
+      fp->info.dup_inputs[fp->info.num_dup_inputs].key = key;
       fp->info.dup_inputs[fp->info.num_dup_inputs].dst =
          LINK_DST(0, 2, LINK_DST_FP20) | LINK_DST(1, 3, LINK_DST_FP20);
       fp->info.num_dup_inputs++;
       fp->info.dup_rows |= 1u << row;
    }
    fp->info.inputs[fp->info.num_inputs].src = src;
+   fp->info.inputs[fp->info.num_inputs].key = key;
    fp->info.inputs[fp->info.num_inputs].dst = dst;
 
    /* grate_state.c flags this entry of the link table when flat shading */
@@ -1751,6 +1760,7 @@ emit_direct_varying_product(struct grate_fp_shader *fp,
          unsigned row = c * 2 + operand;
          unsigned export = operand ? b->Index : a->Index;
          fp->info.inputs[row].src = LINK_SRC(export + 1) | (row << 9);
+         fp->info.inputs[row].key = fp->input_key[export];
          fp->info.inputs[row].dst =
             LINK_DST(swizzle[operand][c], operand, LINK_DST_FP20);
       }
@@ -2549,6 +2559,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    fp->uses_derivatives = false;
    fp->position_sysval = -1;
    fp->position_input = -1;
+   memset(fp->input_key, 0, sizeof(fp->input_key));
    fp->avoid_rows = false;
    fp->register_pressure = false;
    fp->current_instruction = NULL;
@@ -2686,6 +2697,8 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
             /* the vertex position as one more fragment input (tram row) */
             unsigned row = fp->info.num_inputs;
             fp->info.inputs[row].src = LINK_SRC(0) | (row << 9);
+            fp->info.inputs[row].key =
+               GRATE_LINK_KEY(TGSI_SEMANTIC_POSITION, 0);
             fp->info.inputs[row].dst = 0;
             for (int i = 0; i < 4; ++i)
                fp->info.inputs[row].dst |= LINK_DST(i, i, LINK_DST_FP20);

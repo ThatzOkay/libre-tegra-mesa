@@ -1062,6 +1062,24 @@ emit_shader(struct grate_stream *stream, uint32_t **ptrp,
    grate_stream_push_words(stream, ptrp, blob->commands, blob->num_commands, 0);
 }
 
+/* The link table entry `src` with its VC row (the vertex export) replaced by
+ * the export of the vertex program that has the link key. Without a key, or
+ * when the vertex program does not write the varying (undefined in GL), the
+ * entry keeps the export the fragment compiler picked. */
+static uint32_t
+link_src(const struct grate_vertex_shader_state *vs, uint32_t src,
+         uint16_t key)
+{
+   if (key == GRATE_LINK_KEY_NONE)
+      return src;
+   for (unsigned i = 0; i < GRATE_VP_MAX_EXPORTS; i++) {
+      if (vs->export_key[i] == key)
+         return (src & ~TGR3D_SU_INST_EVEN_VC_ROW__MASK) |
+                TGR3D_SU_INST_EVEN_VC_ROW(i);
+   }
+   return src;
+}
+
 static void
 emit_program(struct grate_context *context, uint32_t **ptrp)
 {
@@ -1105,12 +1123,15 @@ emit_program(struct grate_context *context, uint32_t **ptrp)
    linker_insts[2] = host1x_opcode_incr(REG_TGR3D_SU_INST_EVEN(0), num_insts * 2);
 
    for (int i = 0; i < info->num_inputs; ++i) {
-      linker_insts[3 + i * 2] = info->inputs[i].src;
+      linker_insts[3 + i * 2] =
+         link_src(context->vshader, info->inputs[i].src, info->inputs[i].key);
       linker_insts[3 + i * 2 + 1] = info->inputs[i].dst;
    }
    /* the second link of the varyings that also fill columns 2 and 3 */
    for (unsigned i = 0; i < info->num_dup_inputs; ++i) {
-      linker_insts[3 + (info->num_inputs + i) * 2] = info->dup_inputs[i].src;
+      linker_insts[3 + (info->num_inputs + i) * 2] =
+         link_src(context->vshader, info->dup_inputs[i].src,
+                  info->dup_inputs[i].key);
       linker_insts[3 + (info->num_inputs + i) * 2 + 1] = info->dup_inputs[i].dst;
    }
 
