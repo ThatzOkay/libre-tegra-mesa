@@ -190,7 +190,10 @@ grate_set_viewport_states(struct pipe_context *pcontext,
    context->guardband[0] = host1x_opcode_incr(REG_TGR3D_SU_GUARDBAND_W, 3);
    context->guardband[1] = u_bitcast_f2u((3967 - max_x) / scale_x);
    context->guardband[2] = u_bitcast_f2u((3967 - max_y) / scale_y);
-   context->guardband[3] = u_bitcast_f2u(6.99);
+   /* The setup unit clips against the depth guard band: 1.0 is the near
+    * and far planes. (6.99 let primitives through that cross them, and the
+    * depth unit kills what is outside only while the depth test is on.) */
+   context->guardband[3] = u_bitcast_f2u(1.0f);
 
    context->y_invert = viewports[0].scale[1] < 0.0f;
 
