@@ -115,6 +115,94 @@ grate_report_compile_error(const struct pipe_shader_state *template,
       ((struct pipe_shader_state *)template)->error_message = strdup(message);
 }
 
+/* The fragment unit has no TRUNC or CEIL; nir_to_tgsi emits TRUNC for every
+ * float-to-int conversion and integer division when integers are lowered to
+ * floats (after its algebraic passes, so lower_ftrunc does not catch them).
+ * Rewrite them with FLR, which the fragment compiler has:
+ *
+ *    TRUNC d, x  ->  FLR t, |x|;  CMP d, x, -t, t     (x < 0 ? -t : t)
+ *    CEIL  d, x  ->  FLR t, -x;   MOV d, -t
+ */
+struct grate_fs_tgsi_transform_context {
+   struct tgsi_transform_context base;
+   unsigned next_temp;
+};
+
+static void
+grate_fs_tgsi_transform_instruction(struct tgsi_transform_context *ctx,
+                                    struct tgsi_full_instruction *inst)
+{
+   struct grate_fs_tgsi_transform_context *gctx =
+      (struct grate_fs_tgsi_transform_context *)ctx;
+   const unsigned opcode = inst->Instruction.Opcode;
+
+   if (opcode != TGSI_OPCODE_TRUNC && opcode != TGSI_OPCODE_CEIL) {
+      ctx->emit_instruction(ctx, inst);
+      return;
+   }
+
+   const unsigned temp = gctx->next_temp++;
+   tgsi_transform_temp_decl(ctx, temp);
+
+   struct tgsi_full_instruction flr = tgsi_default_full_instruction();
+   flr.Instruction.Opcode = TGSI_OPCODE_FLR;
+   flr.Instruction.NumDstRegs = 1;
+   flr.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+   flr.Dst[0].Register.Index = temp;
+   flr.Dst[0].Register.WriteMask = inst->Dst[0].Register.WriteMask;
+   flr.Instruction.NumSrcRegs = 1;
+   flr.Src[0] = inst->Src[0];
+   if (opcode == TGSI_OPCODE_TRUNC) {
+      flr.Src[0].Register.Absolute = 1;
+      flr.Src[0].Register.Negate = 0;
+   } else {
+      flr.Src[0].Register.Negate = !flr.Src[0].Register.Negate;
+   }
+   ctx->emit_instruction(ctx, &flr);
+
+   struct tgsi_full_instruction out = tgsi_default_full_instruction();
+   out.Instruction.NumDstRegs = 1;
+   out.Instruction.Saturate = inst->Instruction.Saturate;
+   out.Dst[0] = inst->Dst[0];
+   if (opcode == TGSI_OPCODE_TRUNC) {
+      out.Instruction.Opcode = TGSI_OPCODE_CMP;
+      out.Instruction.NumSrcRegs = 3;
+      out.Src[0] = inst->Src[0];
+      tgsi_transform_src_reg_xyzw(&out.Src[1], TGSI_FILE_TEMPORARY, temp);
+      out.Src[1].Register.Negate = 1;
+      tgsi_transform_src_reg_xyzw(&out.Src[2], TGSI_FILE_TEMPORARY, temp);
+   } else {
+      out.Instruction.Opcode = TGSI_OPCODE_MOV;
+      out.Instruction.NumSrcRegs = 1;
+      tgsi_transform_src_reg_xyzw(&out.Src[0], TGSI_FILE_TEMPORARY, temp);
+      out.Src[0].Register.Negate = 1;
+   }
+   ctx->emit_instruction(ctx, &out);
+}
+
+/* NULL if the shader has nothing to rewrite (or on allocation failure) */
+static struct tgsi_token *
+grate_fs_tgsi_transform(const struct tgsi_token *tokens_in)
+{
+   struct tgsi_shader_info info;
+   tgsi_scan_shader(tokens_in, &info);
+
+   const unsigned count = info.opcode_count[TGSI_OPCODE_TRUNC] +
+                          info.opcode_count[TGSI_OPCODE_CEIL];
+   if (!count)
+      return NULL;
+
+   struct grate_fs_tgsi_transform_context ctx = {};
+   ctx.base.transform_instruction = grate_fs_tgsi_transform_instruction;
+   ctx.next_temp = info.file_max[TGSI_FILE_TEMPORARY] + 1;
+
+   /* per rewrite: a temporary declaration and one more instruction */
+   return tgsi_transform_shader(tokens_in,
+                                tgsi_num_tokens(tokens_in) + count * 24,
+                                &ctx.base);
+}
+
+
 static void *
 grate_create_vs_state(struct pipe_context *pcontext,
                       const struct pipe_shader_state *template)
@@ -1995,6 +2083,15 @@ grate_create_fs_state(struct pipe_context *pcontext,
    }
 
    {
+      struct tgsi_token *rewritten = grate_fs_tgsi_transform(so->base.tokens);
+      if (rewritten) {
+         if (template->type == PIPE_SHADER_IR_NIR)
+            FREE((void *)so->base.tokens);
+         so->base.tokens = rewritten;
+      }
+   }
+
+   {
       struct tgsi_shader_info info;
       tgsi_scan_shader(so->base.tokens, &info);
       so->samplers_used = info.samplers_declared;
@@ -2005,7 +2102,7 @@ grate_create_fs_state(struct pipe_context *pcontext,
                                            "large or uses something the "
                                            "hardware compiler does not "
                                            "support");
-      if (template->type == PIPE_SHADER_IR_NIR)
+      if (so->base.tokens != template->tokens)
          FREE((void *)so->base.tokens);
       FREE(so);
       return NULL;
