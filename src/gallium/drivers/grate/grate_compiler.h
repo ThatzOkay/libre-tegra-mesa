@@ -38,6 +38,16 @@ struct tgsi_full_instruction;
 #define GRATE_FP_DRIVER_Z_OFFSET  (GRATE_FP_DRIVER_WORD_BASE + 1)
 #define GRATE_FP_UNIFORM_COMPONENTS 256
 
+/* Vertex exports (VPE output registers, the VC rows of the setup unit's
+ * link table): 0 is the position, and there are 16 of them. */
+#define GRATE_VP_MAX_EXPORTS 16
+
+/* The link key of a varying: its TGSI semantic name and index. Vertex and
+ * fragment programs are compiled apart, so the link table is resolved by key
+ * at draw time (see emit_program() in grate_state.c). 0: no key. */
+#define GRATE_LINK_KEY(name, index) ((uint16_t)((((name) + 1) << 8) | (index)))
+#define GRATE_LINK_KEY_NONE 0
+
 /* Open IF and BGNLOOP constructs of a vertex program, see vp/tgsi.c */
 #define GRATE_VP_MAX_CF_DEPTH 16
 
@@ -58,6 +68,9 @@ struct grate_vp_shader {
    unsigned temp_base; /* 1 with an ARL: r0 is its destination, the program's
                           temporaries start at r1 */
    uint16_t output_mask;
+   /* the export of every TGSI output, and the link key of every export */
+   uint8_t output_export[GRATE_VP_MAX_EXPORTS];
+   uint16_t export_key[GRATE_VP_MAX_EXPORTS];
    uint32_t immediates[GRATE_VP_MAX_IMMEDIATES]
                       [4]; /* raw 32-bit words, slot i of the immediates */
    unsigned num_immediates;
@@ -102,9 +115,12 @@ struct grate_fp_epochs {
 };
 
 struct grate_fp_info {
+   /* src selects the vertex export in its VC_ROW field; key is the link key
+    * of the varying, which replaces that export at draw time */
    struct {
       uint32_t src;
       uint32_t dst;
+      uint16_t key;
    } inputs[16];
    int num_inputs;
    int color_input;
@@ -118,6 +134,7 @@ struct grate_fp_info {
    struct {
       uint32_t src;
       uint32_t dst;
+      uint16_t key;
    } dup_inputs[8];
    unsigned num_dup_inputs;
    uint32_t dup_rows;
@@ -180,6 +197,8 @@ struct grate_fp_shader {
    /* index of the fragment input with the POSITION semantic (gl_FragCoord), -1 none; it
     * is not a varying: the inputs after it are numbered one lower */
    int position_input;
+   /* the link key of every fragment input (after the gl_FragCoord shift) */
+   uint16_t input_key[16];
    bool register_pressure;
    const struct tgsi_full_instruction *current_instruction;
    const struct tgsi_full_instruction *code_end;

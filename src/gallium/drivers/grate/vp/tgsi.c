@@ -76,6 +76,7 @@ static struct vp_dst_operand
 emit_output(struct grate_vp_shader *vp, int index,
             unsigned int write_mask, bool saturate)
 {
+   index = vp->output_export[index];
    vp->output_mask |= 1 << index;
    struct vp_dst_operand ret = {
       .file = VP_DST_FILE_OUTPUT,
@@ -1748,6 +1749,46 @@ resolve_labels(struct grate_vp_shader *vp)
    FREE(index);
 }
 
+/* The exports: the position is export 0, which the setup unit takes the
+ * vertex position from, and the other outputs follow in the order of their
+ * declarations, the point size last, so that the varyings keep the same
+ * exports whether gl_PointSize is written or not. The fragment program finds
+ * them by link key. */
+static void
+assign_exports(struct grate_vp_shader *vp, const struct tgsi_shader_info *info)
+{
+   unsigned next = 1;
+
+   memset(vp->output_export, 0, sizeof(vp->output_export));
+   memset(vp->export_key, 0, sizeof(vp->export_key));
+   vp->export_key[0] = GRATE_LINK_KEY(TGSI_SEMANTIC_POSITION, 0);
+
+   if (info->num_outputs > GRATE_VP_MAX_EXPORTS) {
+      fprintf(stderr, "GRATE VERTEX: too many outputs\n");
+      vp->failed = true;
+      return;
+   }
+
+   for (unsigned pass = 0; pass < 2; pass++) {
+      for (unsigned i = 0; i < info->num_outputs; i++) {
+         const unsigned name = info->output_semantic_name[i];
+
+         if (name == TGSI_SEMANTIC_POSITION ||
+             (name == TGSI_SEMANTIC_PSIZE) != (pass == 1))
+            continue;
+         if (next == GRATE_VP_MAX_EXPORTS) {
+            fprintf(stderr, "GRATE VERTEX: too many outputs\n");
+            vp->failed = true;
+            return;
+         }
+         vp->output_export[i] = next;
+         vp->export_key[next] =
+            GRATE_LINK_KEY(name, info->output_semantic_index[i]);
+         next++;
+      }
+   }
+}
+
 void
 grate_tgsi_to_vp(struct grate_vp_shader *vp, struct tgsi_parse_context *tgsi)
 {
@@ -1764,6 +1805,7 @@ grate_tgsi_to_vp(struct grate_vp_shader *vp, struct tgsi_parse_context *tgsi)
       tgsi_scan_shader(tgsi->Tokens, &info);
       vp->temp_base = info.opcode_count[TGSI_OPCODE_ARL] ? 1 : 0;
       vp->num_temps = vp->temp_base;
+      assign_exports(vp, &info);
    }
 
    while (!tgsi_parse_end_of_tokens(tgsi)) {
