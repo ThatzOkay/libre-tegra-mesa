@@ -241,7 +241,8 @@ static void
 grate_set_blend_color(struct pipe_context *pctx,
                       const struct pipe_blend_color *blend_color)
 {
-   grate_unimplemented();
+   /* Written with every draw that blends with it (emit_program). */
+   grate_context(pctx)->blend_color = *blend_color;
 }
 
 static void
@@ -1119,6 +1120,7 @@ emit_program(struct grate_context *context, uint32_t **ptrp)
    const struct grate_shader_blob *fragment = &context->fshader->blob;
    struct grate_fp_epochs *epochs = context->fshader->info.epochs;
 
+   bool blend_constant = false;
    if (context->blend_key && context->framebuffer.base.nr_cbufs == 1) {
       const struct grate_blend_variant *blended =
          grate_fragment_blend_variant(context->fshader, context->blend_key);
@@ -1126,9 +1128,25 @@ emit_program(struct grate_context *context, uint32_t **ptrp)
          fragment = &blended->blob;
          if (blended->epochs)
             epochs = blended->epochs;
+         blend_constant = grate_fp_blend_uses_constant(context->blend_key);
       }
    }
    emit_shader(stream, ptrp, fragment);
+   if (blend_constant) {
+      /* storage order B, G, R, A, see fp/blend.c */
+      static const unsigned channel[4] = {2, 1, 0, 3};
+      const float *c = context->blend_color.color;
+      GRATE_PUSHBUF_WORD(
+         *ptrp, host1x_opcode_incr(0x820 + GRATE_FP_BLEND_INV_CONST_SLOT, 4));
+      for (unsigned p = 0; p < 4; p++)
+         GRATE_PUSHBUF_WORD(
+            *ptrp, fragment_fp20(1.0f - CLAMP(c[channel[p]], 0.0f, 1.0f)));
+      GRATE_PUSHBUF_WORD(
+         *ptrp, host1x_opcode_incr(0x820 + GRATE_FP_BLEND_CONST_SLOT, 4));
+      for (unsigned p = 0; p < 4; p++)
+         GRATE_PUSHBUF_WORD(
+            *ptrp, fragment_fp20(CLAMP(c[channel[p]], 0.0f, 1.0f)));
+   }
    if (epochs && emit_epochs(context, epochs, ptrp))
       grate_loge("cannot set up the epochs of the fragment program\n");
 

@@ -11,6 +11,15 @@
 
 #define GRATE_FP_BLEND_MAX_PACKETS 3
 
+/* The first of the four slots of the scalar constant bank (registers 32-63)
+ * that hold the blend constant, in storage order B, G, R, A, and of the four
+ * that hold one minus it (the 1 - x operand modifier does not work on an
+ * FP20 constant). Slots 16 and 24 are left alone: they are the quad exchange
+ * registers of a program with derivatives. A program whose constants reach
+ * GRATE_FP_BLEND_INV_CONST_SLOT cannot use the constant factors. */
+#define GRATE_FP_BLEND_INV_CONST_SLOT 20
+#define GRATE_FP_BLEND_CONST_SLOT 28
+
 /**
  * Packs the blend state of render target 0 into a 32-bit key that names one
  * epilogue. Returns 0 when nothing needs doing (blending off and every
@@ -18,6 +27,9 @@
  * epilogue cannot express yet.
  */
 uint32_t grate_fp_blend_key(const struct pipe_rt_blend_state *rt);
+
+/** True if the epilogue of key reads the blend constant. */
+bool grate_fp_blend_uses_constant(uint32_t key);
 
 /**
  * Builds the ALU packets of the epilogue for a key from

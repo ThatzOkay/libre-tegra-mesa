@@ -34,11 +34,13 @@
  *
  *  - A factor built from values that can already be read (for example
  *    INV_DST_ALPHA) is one row in blend_factors[].
- *  - A new value (the blend constant from a uniform, the second fragment
- *    output of dual-source blending) is a member of enum blend_value and a
- *    case in blend_value_operand(); the epilogue also has to make that value
- *    readable, which grate_program.c does by placing it in a register that
- *    survives the destination read.
+ *  - A new value (like the second fragment output of dual-source blending)
+ *    is a member of enum blend_value and a case in blend_value_operand();
+ *    the epilogue also has to make that value readable in a register that
+ *    survives the destination read. The blend constant and one minus it
+ *    are in slots of the scalar constant bank (GRATE_FP_BLEND_CONST_SLOT,
+ *    GRATE_FP_BLEND_INV_CONST_SLOT), which the draw writes when the key
+ *    uses them.
  *  - A new equation is a row in blend_funcs[] if it is a signed sum of the
  *    two products. MIN and MAX are different ALU ops and need their own
  *    branch in grate_fp_blend_alu().
@@ -55,6 +57,8 @@ enum blend_value {
    BLEND_VALUE_SRC_ALPHA,
    BLEND_VALUE_DST_COLOR,
    BLEND_VALUE_DST_ALPHA,
+   BLEND_VALUE_CONST_COLOR,
+   BLEND_VALUE_CONST_ALPHA,
 };
 
 static const struct {
@@ -72,6 +76,10 @@ static const struct {
    {PIPE_BLENDFACTOR_INV_DST_COLOR, BLEND_VALUE_DST_COLOR, true},
    {PIPE_BLENDFACTOR_DST_ALPHA, BLEND_VALUE_DST_ALPHA, false},
    {PIPE_BLENDFACTOR_INV_DST_ALPHA, BLEND_VALUE_DST_ALPHA, true},
+   {PIPE_BLENDFACTOR_CONST_COLOR, BLEND_VALUE_CONST_COLOR, false},
+   {PIPE_BLENDFACTOR_INV_CONST_COLOR, BLEND_VALUE_CONST_COLOR, true},
+   {PIPE_BLENDFACTOR_CONST_ALPHA, BLEND_VALUE_CONST_ALPHA, false},
+   {PIPE_BLENDFACTOR_INV_CONST_ALPHA, BLEND_VALUE_CONST_ALPHA, true},
 };
 
 static const struct {
@@ -150,6 +158,13 @@ blend_value_operand(enum blend_value value, unsigned p)
       src.index = 1;
       src.sub_reg_select_high = true;
       return src;
+   case BLEND_VALUE_CONST_COLOR:
+   case BLEND_VALUE_CONST_ALPHA:
+      /* the scalar constant bank, one FP20 value per storage position */
+      src.index = 32 + GRATE_FP_BLEND_CONST_SLOT +
+                  (value == BLEND_VALUE_CONST_ALPHA ? 3 : p);
+      src.datatype = FP_DATATYPE_FP20;
+      return src;
    }
    UNREACHABLE("invalid blend value");
 }
@@ -164,7 +179,12 @@ blend_factor_operand(enum pipe_blendfactor factor, unsigned p,
          continue;
 
       *src = blend_value_operand(blend_factors[i].value, p);
-      if (blend_factors[i].invert) {
+      if (blend_factors[i].invert &&
+          (blend_factors[i].value == BLEND_VALUE_CONST_COLOR ||
+           blend_factors[i].value == BLEND_VALUE_CONST_ALPHA)) {
+         /* 1 - constant is in the bank too */
+         src->index += GRATE_FP_BLEND_INV_CONST_SLOT - GRATE_FP_BLEND_CONST_SLOT;
+      } else if (blend_factors[i].invert) {
          /* 1 - x, as the premultiplied epilogue always did it */
          src->minus_one = true;
          src->negate = true;
@@ -172,6 +192,32 @@ blend_factor_operand(enum pipe_blendfactor factor, unsigned p,
       return true;
    }
    return false;
+}
+
+static bool
+factor_is_constant(enum pipe_blendfactor factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_CONST_COLOR:
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+grate_fp_blend_uses_constant(uint32_t key)
+{
+   if (!(key & KEY_VALID))
+      return false;
+
+   return factor_is_constant((key >> KEY_RGB_SRC_SHIFT) & KEY_FACTOR_MASK) ||
+          factor_is_constant((key >> KEY_RGB_DST_SHIFT) & KEY_FACTOR_MASK) ||
+          factor_is_constant((key >> KEY_ALPHA_SRC_SHIFT) & KEY_FACTOR_MASK) ||
+          factor_is_constant((key >> KEY_ALPHA_DST_SHIFT) & KEY_FACTOR_MASK);
 }
 
 static bool

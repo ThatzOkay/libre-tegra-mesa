@@ -56,6 +56,7 @@ struct grate_context {
    struct pipe_constant_buffer constant_buffer[PIPE_MAX_CONSTANT_BUFFERS]; // ??, stolen from other drivers but no idea
 
    uint32_t blend_key; /* grate_fp_blend_key(), 0 = not blending */
+   struct pipe_blend_color blend_color;
 
    /* Dual-source blending is drawn in passes, see fp/blend.h. */
    bool blend_dual;

@@ -543,8 +543,27 @@ grate_fragment_blend_variant(struct grate_fragment_shader_state *shader,
       return NULL;
 
    variant->key = key;
-   bool ok;
-   if (shader->info.epochs) {
+   bool ok = true;
+   if (grate_fp_blend_uses_constant(key)) {
+      /* the blend constant takes the last slots of the constant bank */
+      unsigned used = shader->info.num_constants;
+      if (shader->info.epochs) {
+         used = 0;
+         for (unsigned i = 0; i < shader->info.epochs->count; i++) {
+            const struct grate_fp_epoch *e = &shader->info.epochs->epoch[i];
+            used = MAX2(used, e->const_bank + e->num_constants);
+         }
+      }
+      if (used > GRATE_FP_BLEND_INV_CONST_SLOT) {
+         grate_loge("blend: the program uses %u constant slots, the blend "
+                    "constant needs the slots from %u\n", used,
+                    GRATE_FP_BLEND_INV_CONST_SLOT);
+         ok = false;
+      }
+   }
+   if (!ok) {
+      /* logged above */
+   } else if (shader->info.epochs) {
       ok = create_blend_epochs(shader, key, variant);
    } else {
       ok = create_blend_blob(&shader->blob, shader->num_fp_instrs,
