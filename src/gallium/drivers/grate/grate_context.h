@@ -44,6 +44,10 @@ struct grate_context {
    /* the registers of the pixels in flight between the epochs of a
     * fragment program, see emit_epochs() */
    struct grate_bo *pixel_spill_bo;
+   /* the fragment constants of the draws, one slice per draw (see
+    * emit_epochs()): a ring, so a draw never writes what the GPU reads */
+   struct grate_bo *const_ring_bo;
+   unsigned const_ring_offset;
    struct grate_channel *gr2d;
    struct grate_channel *gr3d;
 

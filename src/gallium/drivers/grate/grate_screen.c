@@ -16,6 +16,7 @@
 #include "grate_context.h"
 #include "grate_resource.h"
 #include "grate_screen.h"
+#include "grate_prof.h"
 
 static const struct debug_named_value debug_options[] = {
    { "unimplemented", GRATE_DEBUG_UNIMPLEMENTED,
@@ -76,6 +77,13 @@ grate_screen_init_caps(struct grate_screen *screen)
    grate_trace();
 
    u_init_pipe_screen_caps(&screen->base, 1);
+
+   /*
+    * No upload throttling: it waits on the fence of an earlier flush, and
+    * grate_context_flush() returns none because it drains the channels
+    * before it returns.
+    */
+   caps->max_texture_upload_memory_budget = 0;
 
    /*
    // NV30 reference values, check and uncomment them
@@ -521,6 +529,7 @@ grate_screen_create(int fd)
    int err;
 
    grate_debug = debug_get_option_grate_debug();
+   grate_prof_init();
    grate_trace();
 
    screen = CALLOC_STRUCT(grate_screen);

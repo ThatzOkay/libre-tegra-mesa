@@ -38,6 +38,7 @@ grate_resource_get_handle(struct pipe_screen *pscreen,
       return false;
 
    resource = grate_resource(presource);
+   grate_bo_wait_why = "export";
    if (grate_bo_wait(resource->bo))
       return false;
 
@@ -97,7 +98,15 @@ grate_resource_transfer_map(struct pipe_context *pcontext,
       return NULL;
    ptrans = &gtrans->b;
 
-   if (grate_bo_map(resource->bo, &ret)) {
+   /* The upload manager and the state tracker only write ranges the GPU has
+    * not been given, so an unsynchronized map must not wait for the last draw.
+    */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
+      grate_bo_wait_why = presource->target == PIPE_BUFFER ?
+         "xfer-map buffer" : "xfer-map texture";
+   if ((usage & PIPE_MAP_UNSYNCHRONIZED) ?
+          grate_bo_map_nosync(resource->bo, &ret) :
+          grate_bo_map(resource->bo, &ret)) {
       slab_free(&context->transfer_pool, gtrans);
       return NULL;
    }
@@ -431,7 +440,9 @@ grate_resource_copy_region(struct pipe_context *pcontext,
    }
 
    /* the mapping waits for the GPU */
-   if (grate_bo_map(src->bo, &src_map) || grate_bo_map(dst->bo, &dst_map))
+   grate_bo_wait_why = "blit-copy src";
+   if (grate_bo_map(src->bo, &src_map) ||
+       (grate_bo_wait_why = "blit-copy dst", grate_bo_map(dst->bo, &dst_map)))
       return;
 
    util_copy_box((uint8_t *)dst_map + dst->level_offset[dst_level],
@@ -565,8 +576,10 @@ grate_blit_convert_cpu(const struct pipe_blit_info *info,
       return;
    }
 
+   grate_bo_wait_why = "blit-conv src";
    if (grate_bo_map(src->bo, &src_map))
       return;
+   grate_bo_wait_why = "blit-conv dst";
    if (dst->bo != src->bo && grate_bo_map(dst->bo, &dst_map)) {
       grate_bo_unmap(src->bo);
       return;
@@ -943,6 +956,7 @@ grate_clear_depth_stencil(struct pipe_context *pipe,
 static void
 grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
 {
+   grate_bo_wait_why = "flush_resource";
    int err = grate_bo_wait(grate_resource(resource)->bo);
    if (err)
       grate_loge("resource wait failed: %d\n", err);
