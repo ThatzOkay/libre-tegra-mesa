@@ -172,16 +172,24 @@ grate_set_viewport_states(struct pipe_context *pcontext,
    context->viewport[0] = host1x_opcode_incr(REG_TGR3D_SU_VIEWPORT_X, 6);
    context->viewport[1] = u_bitcast_f2u(viewports[0].translate[0] * 16.0f);
    context->viewport[2] = u_bitcast_f2u(viewports[0].translate[1] * 16.0f);
-   context->viewport[3] = u_bitcast_f2u(viewports[0].translate[2] - zeps);
+   /* The depth range, scaled into [0, 1 - 2 * zeps] for the setup unit (the
+    * hardware depth stays below 1.0). It can be reversed (near > far) or
+    * empty (near == far); the depth unit kills outside [QR_Z_MIN, QR_Z_MAX],
+    * which are the smaller and the larger end of the range as given, rounded
+    * outwards (0 and 0xfffff for the full range). */
+   const float near = viewports[0].translate[2] - viewports[0].scale[2];
+   const float far = viewports[0].translate[2] + viewports[0].scale[2];
+   const float shrink = 1.0f - 2.0f * zeps;
+   context->viewport[3] = u_bitcast_f2u((near + far) * 0.5f * shrink);
    context->viewport[4] = u_bitcast_f2u(viewports[0].scale[0] * 16.0f);
    context->viewport[5] = u_bitcast_f2u(viewports[0].scale[1] * 16.0f);
-   context->viewport[6] = u_bitcast_f2u(viewports[0].scale[2] - zeps);
+   context->viewport[6] = u_bitcast_f2u((far - near) * 0.5f * shrink);
 
-   uint32_t depth_near = (viewports[0].translate[2] - viewports[0].scale[2]) * hw_scale;
-   uint32_t depth_far = (viewports[0].translate[2] + viewports[0].scale[2]) * hw_scale;
+   const float z_min = CLAMP(MIN2(near, far), 0.0f, 1.0f);
+   const float z_max = CLAMP(MAX2(near, far), 0.0f, 1.0f);
    context->viewport[7] = host1x_opcode_incr(REG_TGR3D_QR_Z_MIN, 2);
-   context->viewport[8] = depth_near;
-   context->viewport[9] = depth_far;
+   context->viewport[8] = (uint32_t)floorf(z_min * hw_scale);
+   context->viewport[9] = MIN2((uint32_t)ceilf(z_max * hw_scale), hw_scale);
 
    assert(viewports[0].scale[0] >= 0.0f);
    float max_x = fabs(viewports[0].translate[0]);
