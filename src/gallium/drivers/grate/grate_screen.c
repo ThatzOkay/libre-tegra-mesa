@@ -470,7 +470,7 @@ grate_screen_query_dmabuf_modifiers(struct pipe_screen *pscreen,
    }
 }
 
-static const nir_shader_compiler_options grate_base_compiler_options = {
+static const nir_shader_compiler_options grate_vertex_compiler_options = {
    /*
    .fuse_ffma32 = true,
    .fuse_ffma64 = true,
@@ -494,6 +494,8 @@ static const nir_shader_compiler_options grate_base_compiler_options = {
    .max_unroll_iterations = 32,
    .lower_fdiv = true,
    .no_integers = true,
+   /* the vertex compiler has no SSG (the fragment compiler rewrites it) */
+   .lower_fsign = true,
 };
 
 /* The fragment unit has SFU SIN and COS, but their argument format (the
@@ -555,7 +557,7 @@ grate_screen_create(int fd)
    screen->base.query_dmabuf_modifiers = grate_screen_query_dmabuf_modifiers;
    screen->base.is_dmabuf_modifier_supported = grate_screen_is_dmabuf_modifier_supported;
    
-   screen->base.nir_options[MESA_SHADER_VERTEX] = &grate_base_compiler_options;
+   screen->base.nir_options[MESA_SHADER_VERTEX] = &grate_vertex_compiler_options;
    screen->base.nir_options[MESA_SHADER_FRAGMENT] = &grate_fragment_compiler_options;
 
    /* fence functions */
