@@ -43,6 +43,9 @@ struct grate_bo {
      */
     struct drm_tegra_channel *pending_channel;
     struct drm_tegra_fence pending;
+    /* Serial of the open job that uses this BO and was not submitted yet,
+     * 0 if none: the CPU must submit it before touching the BO. */
+    uint32_t open_batch;
 
     /* List of channel mappings where made for this BO, for cleanup */
     struct util_dynarray channel_maps;
@@ -50,12 +53,19 @@ struct grate_bo {
 
 struct grate_device;
 
+/* Name of the caller of the next grate_bo_wait()/grate_bo_map(), for GRATE_BO_WAIT_LOG */
+extern const char *grate_bo_wait_why;
+
 struct grate_bo *grate_bo_alloc(struct grate_device *drm, uint32_t size, uint32_t flags);
 struct grate_bo *grate_bo_ref(struct grate_bo *bo);
 void grate_bo_unref(struct grate_bo *bo);
 int grate_bo_get_handle(struct grate_bo *bo, uint32_t *handle);
 int grate_bo_wait(struct grate_bo *bo);
+/* Buffers up to this size keep their CPU mapping after grate_bo_unmap(). */
+#define GRATE_BO_KEEP_MAPPED (1024 * 1024)
+
 int grate_bo_map(struct grate_bo *bo, void **ptr);
+int grate_bo_map_nosync(struct grate_bo *bo, void **ptr);
 int grate_bo_unmap(struct grate_bo *bo);
 
 int grate_bo_export(struct grate_bo *bo, uint32_t flags);

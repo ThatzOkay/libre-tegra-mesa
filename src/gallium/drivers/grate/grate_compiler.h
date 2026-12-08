@@ -110,7 +110,6 @@ struct grate_fp_epochs {
    uint32_t *program; /* the blocks, uploaded on first use */
    unsigned program_bytes;
    struct grate_bo *program_bo;
-   struct grate_bo *constant_bo;
    unsigned constant_bytes;
 };
 

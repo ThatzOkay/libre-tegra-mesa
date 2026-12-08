@@ -43,6 +43,11 @@ struct grate_device {
    pthread_mutex_t bo_map_lock;
    struct util_sparse_array bo_map;
    
+   /* The stream whose job is still open (see grate_stream_begin()), and the
+    * serial of the last job opened. Only one job is open at a time. */
+   struct grate_stream *batch_stream;
+   uint32_t batch_serial;
+
    // Identifies the SoC that this GPU belongs to
    enum drm_tegra_soc_id soc_id;
 };

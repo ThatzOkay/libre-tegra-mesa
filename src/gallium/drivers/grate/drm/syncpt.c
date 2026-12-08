@@ -32,6 +32,7 @@
 #include <sys/ioctl.h>
 
 #include "grate_device.h"
+#include "grate_prof.h"
 #include "tegra_private.h"
 #include "tegra_classic.h"
 
@@ -102,7 +103,9 @@ drm_tegra_fence_wait(struct drm_tegra_fence *fence, unsigned long timeout, const
 
     unsigned long long t0 = drm_trace_level() ? drm_tegra_now_us() : 0;
 
+    GRATE_PROF_ENTER(!strcmp(why, "drain") ? GRATE_PROF_WAIT_DRAIN : GRATE_PROF_WAIT_BO);
     err = ioctl(fence->drm->fd, GRATE_CLASSIC_IOCTL_SYNCPT_WAIT, &args);
+    GRATE_PROF_LEAVE();
     if (err < 0)
         err = -errno;
 

@@ -40,6 +40,10 @@ struct grate_vertex_state {
 void
 grate_emit_state(struct grate_context *context, uint32_t **ptrp);
 
+/* How many relocations grate_emit_state() will push. */
+unsigned
+grate_emit_state_relocs(struct grate_context *context);
+
 bool
 grate_prepare_textures(struct grate_context *context);
 

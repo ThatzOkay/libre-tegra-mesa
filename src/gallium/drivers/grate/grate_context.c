@@ -8,6 +8,7 @@
 #include "grate_bo.h"
 #include "grate_device.h"
 #include "grate_context.h"
+#include "grate_prof.h"
 #include "util/u_inlines.h"
 #include "grate_draw.h"
 #include "grate_program.h"
@@ -17,7 +18,7 @@
 
 static int
 grate_channel_create(struct grate_context *context,
-                     enum drm_tegra_class class,
+                     enum drm_tegra_class class, bool batching,
                      struct grate_channel **channelp)
 {
    struct grate_screen *screen = grate_screen(context->base.screen);
@@ -44,7 +45,8 @@ grate_channel_create(struct grate_context *context,
       screen->drm,
       drm_channel,
       &channel->stream,
-      32768
+      32768,
+      batching
    );
    if (err < 0) {
       FREE(channel);
@@ -81,6 +83,7 @@ grate_context_destroy(struct pipe_context *pcontext)
 
    grate_bo_unref(context->spill_bo);
    grate_bo_unref(context->pixel_spill_bo);
+   grate_bo_unref(context->const_ring_bo);
    slab_destroy_child(&context->transfer_pool);
 
    grate_channel_delete(context->gr3d);
@@ -96,7 +99,10 @@ grate_context_flush(struct pipe_context *pcontext,
    struct grate_context *context = grate_context(pcontext);
    if (drm_trace_level())
       fprintf(stderr, "grate-drm: flush flags 0x%x\n", (unsigned)flags);
-   int err = drm_tegra_channel_drain(context->gr3d->stream.channel);
+   /* the draws recorded since the last submit go to the GPU first */
+   int err = grate_stream_flush(&context->gr3d->stream, false);
+   if (!err)
+      err = drm_tegra_channel_drain(context->gr3d->stream.channel);
    if (!err)
       err = drm_tegra_channel_drain(context->gr2d->stream.channel);
    if (err)
@@ -122,14 +128,17 @@ grate_screen_context_create(struct pipe_screen *pscreen,
    context->base.screen = pscreen;
    context->base.priv = priv;
 
-   err = grate_channel_create(context, DRM_TEGRA_GR2D, &context->gr2d);
+   err = grate_channel_create(context, DRM_TEGRA_GR2D, false, &context->gr2d);
    if (err < 0) {
       fprintf(stderr, "grate_channel_create() failed: %d\n", err);
       FREE(context);
       return NULL;
    }
 
-   err = grate_channel_create(context, DRM_TEGRA_GR3D, &context->gr3d);
+   /* Job batching is on; GRATE_BATCH=0 turns it off. */
+   const char *batch_env = getenv("GRATE_BATCH");
+   err = grate_channel_create(context, DRM_TEGRA_GR3D,
+                              !batch_env || atoi(batch_env), &context->gr3d);
    if (err < 0) {
       fprintf(stderr, "grate_channel_create() failed: %d\n", err);
       FREE(context);
@@ -156,6 +165,7 @@ grate_screen_context_create(struct pipe_screen *pscreen,
    grate_context_program_init(&context->base);
    grate_context_vbo_init(&context->base);
    grate_context_draw_init(&context->base);
+   grate_prof_wrap_context(&context->base);
 
    return &context->base;
 }

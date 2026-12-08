@@ -44,6 +44,8 @@
 #include "grate_common.h"
 #include "grate_device.h"
 #include "grate_bo.h"
+#include <time.h>
+#include "grate_stream.h"
 
 static void grate_bo_free(struct grate_bo *bo)
 {
@@ -164,12 +166,102 @@ grate_bo_get_handle(struct grate_bo *bo, uint32_t *handle)
     return 0;
 }
 
+/* Who is about to wait (set by the caller, used once): for GRATE_BO_WAIT_LOG */
+const char *grate_bo_wait_why;
+
+#define GRATE_WAIT_WHYS 12
+
+static struct {
+   const char *why;
+   unsigned count, flushed, blocked_waits;
+   unsigned long long blocked_us, flush_us, bytes;
+} wait_log[GRATE_WAIT_WHYS];
+
+static unsigned long long
+wait_now_us(void)
+{
+   struct timespec ts;
+
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (unsigned long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static void
+wait_log_report(void)
+{
+   for (unsigned i = 0; i < GRATE_WAIT_WHYS && wait_log[i].why; i++) {
+      fprintf(stderr,
+              "grate-bowait: %-20s %5u waits, %5u flushed the open job (%llu us), "
+              "%5u blocked on the GPU (%llu us), avg size %llu\n",
+              wait_log[i].why, wait_log[i].count, wait_log[i].flushed,
+              wait_log[i].flush_us, wait_log[i].blocked_waits,
+              wait_log[i].blocked_us, wait_log[i].bytes / wait_log[i].count);
+   }
+   fprintf(stderr, "grate-bowait: --\n");
+   memset(wait_log, 0, sizeof(wait_log));
+}
+
 int
 grate_bo_wait(struct grate_bo *bo)
 {
-   if (!bo->pending_channel)
-      return 0;
-   return drm_tegra_fence_wait(&bo->pending, 1000000000UL, "bo");
+   static int logging = -1;
+   struct grate_stream *batch = bo->drm->batch_stream;
+   const char *why = grate_bo_wait_why ? grate_bo_wait_why : "other";
+   unsigned long long t0 = 0, t1 = 0, t2 = 0;
+   bool flushed = false, blocked = false;
+   int ret = 0;
+
+   grate_bo_wait_why = NULL;
+   if (logging < 0)
+      logging = getenv("GRATE_BO_WAIT_LOG") != NULL;
+   if (logging)
+      t0 = wait_now_us();
+
+   /* The draws that use the BO may still sit in the open job */
+   if (bo->open_batch && batch && batch->batch_serial == bo->open_batch) {
+      if (batch->status != GRATE_STREAM_READY) {
+         grate_bo_loge(bo, "wait on a BO of the job being built\n");
+         return -EBUSY;
+      }
+      int err = grate_stream_flush(batch, false);
+      if (err)
+         return err;
+      flushed = true;
+   }
+   if (logging)
+      t1 = wait_now_us();
+   if (bo->pending_channel) {
+      blocked = true;
+      ret = drm_tegra_fence_wait(&bo->pending, 1000000000UL, "bo");
+   }
+
+   if (logging) {
+      static unsigned long long last_report;
+      unsigned i;
+
+      t2 = wait_now_us();
+      for (i = 0; i < GRATE_WAIT_WHYS - 1 && wait_log[i].why &&
+                  strcmp(wait_log[i].why, why); i++)
+         ;
+      wait_log[i].why = why;
+      wait_log[i].count++;
+      wait_log[i].bytes += bo->size;
+      if (flushed) {
+         wait_log[i].flushed++;
+         wait_log[i].flush_us += t1 - t0;
+      }
+      if (blocked) {
+         wait_log[i].blocked_waits++;
+         wait_log[i].blocked_us += t2 - t1;
+      }
+      if (!last_report)
+         last_report = t2;
+      if (t2 - last_report > 2000000) {
+         wait_log_report();
+         last_report = t2;
+      }
+   }
+   return ret;
 }
 
 int grate_bo_map(struct grate_bo *bo, void **ptr)
@@ -177,6 +269,12 @@ int grate_bo_map(struct grate_bo *bo, void **ptr)
    int wait_err = grate_bo_wait(bo);
    if (wait_err)
       return wait_err;
+   return grate_bo_map_nosync(bo, ptr);
+}
+
+/* Map without waiting for the GPU: for ranges the GPU does not use. */
+int grate_bo_map_nosync(struct grate_bo *bo, void **ptr)
+{
    struct grate_device *drm = bo->drm;
 
    if (!bo->map) {
@@ -223,6 +321,12 @@ int grate_bo_unmap(struct grate_bo *bo)
         return 0;
 
     grate_bo_logd(bo, "\n");
+
+    /* Small buffers stay mapped (grate_bo_free unmaps them): a map costs
+     * two syscalls and the streaming uploads map the same buffer per draw.
+     */
+    if (bo->size <= GRATE_BO_KEEP_MAPPED)
+        return 0;
 
     if (munmap(bo->map, bo->size))
         return -errno;

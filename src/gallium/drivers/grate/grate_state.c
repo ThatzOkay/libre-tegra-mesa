@@ -941,6 +941,8 @@ emit_fs_uniforms(struct grate_context *context, uint32_t **ptrp)
  * the engine.
  */
 #define GRATE_PIXEL_SPILL_SIZE (1 << 20) /* per pixel pipeline */
+#define GRATE_CONST_RING_SIZE (256 * 1024)
+#define GRATE_CONST_SLICE_ALIGN 64
 
 static int
 emit_epochs(struct grate_context *context, struct grate_fp_epochs *epochs,
@@ -963,10 +965,6 @@ emit_epochs(struct grate_context *context, struct grate_fp_epochs *epochs,
       for (unsigned i = 0; i < epochs->count; i++)
          epochs->constant_bytes +=
             (1 + epochs->epoch[i].num_constants) * sizeof(uint32_t);
-      epochs->constant_bo =
-         grate_bo_alloc(context->drm, epochs->constant_bytes, 0);
-      if (!epochs->constant_bo)
-         return -ENOMEM;
    }
    if (!context->pixel_spill_bo) {
       context->pixel_spill_bo =
@@ -975,11 +973,32 @@ emit_epochs(struct grate_context *context, struct grate_fp_epochs *epochs,
          return -ENOMEM;
    }
 
-   /* The constants change with the uniforms. Mapping the buffer waits for
-    * the draw that used it last. */
-   if (grate_bo_map(epochs->constant_bo, &map))
+   /* The constants change with the uniforms, so every draw writes a slice
+    * of its own from the ring.
+    */
+   unsigned slice = align(epochs->constant_bytes, GRATE_CONST_SLICE_ALIGN);
+   if (!context->const_ring_bo) {
+      context->const_ring_bo =
+         grate_bo_alloc(context->drm, GRATE_CONST_RING_SIZE, 0);
+      if (!context->const_ring_bo)
+         return -ENOMEM;
+   }
+   if (context->const_ring_offset + slice > GRATE_CONST_RING_SIZE) {
+      /* Start a new ring: the draws that read the old one keep it alive,
+       * and the CPU does not wait (this runs inside a draw, whose job
+       * cannot be submitted yet). */
+      grate_bo_unref(context->const_ring_bo);
+      context->const_ring_bo =
+         grate_bo_alloc(context->drm, GRATE_CONST_RING_SIZE, 0);
+      context->const_ring_offset = 0;
+      if (!context->const_ring_bo)
+         return -ENOMEM;
+   }
+   if (grate_bo_map_nosync(context->const_ring_bo, &map))
       return -EIO;
-   uint32_t *packet = map;
+   unsigned base = context->const_ring_offset;
+   context->const_ring_offset += slice;
+   uint32_t *packet = (uint32_t *)((uint8_t *)map + base);
    for (unsigned i = 0; i < epochs->count; i++) {
       const struct grate_fp_epoch *epoch = &epochs->epoch[i];
 
@@ -1030,7 +1049,7 @@ emit_epochs(struct grate_context *context, struct grate_fp_epochs *epochs,
       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
                                    REG_TGR3D_PSEQ_COMMAND_EVEN(slot++), 2));
       GRATE_PUSHBUF_WORD(*ptrp, 1 + epoch->num_constants);
-      grate_stream_push_reloc(stream, ptrp, epochs->constant_bo,
+      grate_stream_push_reloc(stream, ptrp, context->const_ring_bo,
                               const_offset[i]);
 
       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
@@ -1080,6 +1099,27 @@ link_src(const struct grate_vertex_shader_state *vs, uint32_t src,
    return src;
 }
 
+/* The fragment program of the draw and its epochs: the blend variant when
+ * the blend state has one. */
+static struct grate_fp_epochs *
+fragment_program(struct grate_context *context,
+                 const struct grate_shader_blob **fragment)
+{
+   struct grate_fp_epochs *epochs = context->fshader->info.epochs;
+
+   *fragment = &context->fshader->blob;
+   if (context->blend_key && context->framebuffer.base.nr_cbufs == 1) {
+      const struct grate_blend_variant *blended =
+         grate_fragment_blend_variant(context->fshader, context->blend_key);
+      if (blended) {
+         *fragment = &blended->blob;
+         if (blended->epochs)
+            epochs = blended->epochs;
+      }
+   }
+   return epochs;
+}
+
 static void
 emit_program(struct grate_context *context, uint32_t **ptrp)
 {
@@ -1087,18 +1127,8 @@ emit_program(struct grate_context *context, uint32_t **ptrp)
    uint32_t cull_face_linker_setup;
 
    emit_shader(stream, ptrp, &context->vshader->blob);
-   const struct grate_shader_blob *fragment = &context->fshader->blob;
-   struct grate_fp_epochs *epochs = context->fshader->info.epochs;
-
-   if (context->blend_key && context->framebuffer.base.nr_cbufs == 1) {
-      const struct grate_blend_variant *blended =
-         grate_fragment_blend_variant(context->fshader, context->blend_key);
-      if (blended) {
-         fragment = &blended->blob;
-         if (blended->epochs)
-            epochs = blended->epochs;
-      }
-   }
+   const struct grate_shader_blob *fragment;
+   struct grate_fp_epochs *epochs = fragment_program(context, &fragment);
    emit_shader(stream, ptrp, fragment);
    if (epochs && emit_epochs(context, epochs, ptrp))
       grate_loge("cannot set up the epochs of the fragment program\n");
@@ -1182,6 +1212,7 @@ grate_prepare_textures(struct grate_context *ctx)
          return false;
 
       void *src, *dst;
+      grate_bo_wait_why = "tex-detile src";
       if (grate_bo_map(res->bo, &src))
          return false;
       if (grate_bo_map(res->sampler_bo, &dst)) {
@@ -1315,20 +1346,62 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
    *ptrp = ptr;
 }
 
+/* The relocations grate_emit_state() pushes for the current state: the
+ * kernel takes at most 64 per job, and the batching stream submits the open
+ * job before a draw that would not fit (see grate_stream_reserve()). Keep in
+ * step with the grate_stream_push_reloc() calls of the emit_* functions. */
+unsigned
+grate_emit_state_relocs(struct grate_context *context)
+{
+   const struct grate_framebuffer_state *fb = &context->framebuffer;
+   const struct grate_shader_blob *fragment;
+   unsigned relocs = context->vs->num_elements;
+
+   for (unsigned i = 0; i < fb->num_rts; i++)
+      if (fb->rt_mask & (1u << i))
+         relocs++;
+
+   if (context->fshader->info.num_spill_slots)
+      relocs++;
+
+   /* the pixel spill buffer of the two pipes, and per epoch the constants
+    * and the program */
+   struct grate_fp_epochs *epochs = fragment_program(context, &fragment);
+   if (epochs)
+      relocs += 2 + 2 * epochs->count;
+
+   for (unsigned i = 0; i < 16; i++)
+      if (context->sampler_views[i] && context->samplers[i])
+         relocs++;
+
+   return relocs;
+}
+
+/* a state group that the open job already holds is left out, see
+ * grate_stream_state_end() */
+#define EMIT_GROUP(group, call)                                         \
+   do {                                                                 \
+      struct grate_stream *stream_ = &context->gr3d->stream;           \
+      struct grate_state_mark mark_ =                                   \
+         grate_stream_state_begin(stream_, *ptrp);                      \
+      call;                                                             \
+      grate_stream_state_end(stream_, group, mark_, ptrp);              \
+   } while (0)
+
 void
 grate_emit_state(struct grate_context *context, uint32_t **ptrp)
 {
-   emit_render_targets(context, ptrp);
-   emit_viewport(context, ptrp);
-   emit_guardband(context, ptrp);
-   emit_scissor(context, ptrp);
-   emit_zsa_state(context, ptrp);
-   emit_stencil_state(context, ptrp);
-   emit_attribs(context, ptrp);
-   emit_vs_uniforms(context, ptrp);
-   emit_fs_uniforms(context, ptrp);
-   emit_program(context, ptrp);
-   emit_textures(context, ptrp);
+   EMIT_GROUP(1, emit_render_targets(context, ptrp));
+   EMIT_GROUP(2, emit_viewport(context, ptrp));
+   EMIT_GROUP(3, emit_guardband(context, ptrp));
+   EMIT_GROUP(4, emit_scissor(context, ptrp));
+   EMIT_GROUP(5, emit_zsa_state(context, ptrp));
+   EMIT_GROUP(6, emit_stencil_state(context, ptrp));
+   EMIT_GROUP(7, emit_attribs(context, ptrp));
+   EMIT_GROUP(8, emit_vs_uniforms(context, ptrp));
+   EMIT_GROUP(9, emit_fs_uniforms(context, ptrp));
+   EMIT_GROUP(10, emit_program(context, ptrp));
+   EMIT_GROUP(11, emit_textures(context, ptrp));
 }
 
 void

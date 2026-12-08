@@ -11,6 +11,7 @@
 #include "grate_common.h"
 #include "grate_context.h"
 #include "grate_draw.h"
+#include "grate_prof.h"
 #include "grate_program.h"
 #include "grate_resource.h"
 #include "grate_state.h"
@@ -563,22 +564,52 @@ grate_draw_vbo(struct pipe_context *pcontext,
    if (!grate_draw_pivot(pcontext, info, draws, &pivot))
       return;
 
-   if (!grate_prepare_textures(context))
+   GRATE_PROF_ENTER(GRATE_PROF_TEXTURES);
+   bool textures_ok = grate_prepare_textures(context);
+   GRATE_PROF_LEAVE();
+   if (!textures_ok)
       return;
 
+   GRATE_PROF_ENTER(GRATE_PROF_STREAM);
+   const unsigned reloc_bound =
+      grate_emit_state_relocs(context) + (info->index_size ? 1 : 0);
+   err = grate_stream_reserve(stream, reloc_bound);
+   if (err < 0) {
+      GRATE_PROF_LEAVE();
+      grate_loge("grate_stream_reserve() failed: %d\n", err);
+      return;
+   }
+   const unsigned relocs_before = grate_stream_open_relocs(stream);
    err = grate_stream_begin(stream, &ptr);
+   GRATE_PROF_LEAVE();
    if (err < 0) {
       grate_loge("grate_stream_begin() failed: %d\n", err);
       return;
    }
 
    /*
+    * A draw that follows another in the same job starts rewriting the
+    * state while that one still runs, which hangs the 3D engine. Like
+    * NVIDIA's NvRmStreamPushWaitLast, make host1x wait for the job's last
+    * sync point increment (WAIT_SYNCPT, reg 0x8 of the host1x class, data
+    * 0), then return to the 3D class. The kernel patches the threshold.
+    */
+   grate_stream_wait_last(stream, &ptr);
+
+   /*
     * The state needs to be re-initialized on each draw since tegra doesn't
     * support context switching in a good way, hardware is optimized for
     * uploading.
     */
-   grate_init_state(context, &ptr);
+   GRATE_PROF_ENTER(GRATE_PROF_STATE);
+   {
+      struct grate_state_mark mark =
+         grate_stream_state_begin(stream, ptr);
+      grate_init_state(context, &ptr);
+      grate_stream_state_end(stream, 0, mark, &ptr);
+   }
    grate_emit_state(context, &ptr);
+   GRATE_PROF_LEAVE();
 
    uint16_t out_mask = context->vshader->output_mask;
    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_incr(REG_TGR3D_IDX_ATTR_MASK, 1));
@@ -674,9 +705,17 @@ grate_draw_vbo(struct pipe_context *pcontext,
    /* BO maps, cross-channel use and context flush wait on the recorded fences.
     * Consecutive draws on this channel can therefore run without CPU waits.
     */
-   err = grate_stream_flush(stream, false);
+   /* the reservation above is what keeps a batched job under the kernel's
+    * limit: say so when the count of grate_emit_state_relocs() is too low */
+   if (stream->batching &&
+       grate_stream_open_relocs(stream) - relocs_before > reloc_bound)
+      grate_loge("draw used %u relocations, reserved %u\n",
+                 grate_stream_open_relocs(stream) - relocs_before,
+                 reloc_bound);
+
+   err = grate_stream_commit(stream);
    if (err < 0)
-      grate_loge("grate_stream_flush() failed: %d\n", err);
+      grate_loge("grate_stream_commit() failed: %d\n", err);
 
    if (info->index_size && info->has_user_indices)
       pipe_resource_reference(&index_buffer, NULL);
