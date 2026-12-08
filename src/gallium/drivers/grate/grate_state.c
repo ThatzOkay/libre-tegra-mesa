@@ -1309,9 +1309,11 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
       if (sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR)
          lo |= TGR3D_TEX_TEXDESC_LO_LERP_MAG;
       bool mipmaps = sampler->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
+      /* No TRILINEAR_OPT: it blends two levels only near the switch from
+       * one to the next ("brilinear"), which GL's LINEAR_MIPMAP_* does not
+       * allow. */
       if (mipmaps && sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
-         lo |= TGR3D_TEX_TEXDESC_LO_LERP_MIP |
-               TGR3D_TEX_TEXDESC_LO_TRILINEAR_OPT(TGR3D_STATE_ENABLED);
+         lo |= TGR3D_TEX_TEXDESC_LO_LERP_MIP;
       unsigned last = MIN2(view->u.tex.last_level, res->b.last_level);
       float min_lod = CLAMP(sampler->min_lod, 0.0f, 255.0f / 16);
       float max_lod = CLAMP(MIN2(sampler->max_lod, (float)last),
