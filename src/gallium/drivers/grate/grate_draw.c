@@ -579,13 +579,15 @@ grate_draw_vbo(struct pipe_context *pcontext,
       grate_loge("grate_stream_reserve() failed: %d\n", err);
       return;
    }
-   const unsigned relocs_before = grate_stream_open_relocs(stream);
    err = grate_stream_begin(stream, &ptr);
    GRATE_PROF_LEAVE();
    if (err < 0) {
       grate_loge("grate_stream_begin() failed: %d\n", err);
       return;
    }
+   /* the device lock is ours from here: no other thread flushes this job or
+    * starts another one until grate_stream_end() */
+   const unsigned relocs_before = grate_stream_open_relocs(stream);
 
    /*
     * A draw that follows another in the same job starts rewriting the
@@ -622,6 +624,7 @@ grate_draw_vbo(struct pipe_context *pcontext,
       if (info->has_user_indices) {
          if (!util_upload_index_buffer(pcontext, info, draws, &index_buffer, &index_offset, 64)) {
             fprintf(stderr, "%s: util_upload_index_buffer() failed\n", __func__);
+            grate_stream_abort(stream, relocs_before, false);
             return;
          }
       } else
@@ -689,6 +692,8 @@ grate_draw_vbo(struct pipe_context *pcontext,
    err = grate_stream_push_sync_cond(stream, &ptr, DRM_TEGRA_SYNC_COND_RD_DONE);
    if (err < 0) {
       grate_loge("grate_stream_push_sync_cond() failed: %d\n", err);
+      /* the sync point count of the job is unknown now: drop it */
+      grate_stream_abort(stream, relocs_before, true);
       if (info->index_size && info->has_user_indices)
          pipe_resource_reference(&index_buffer, NULL);
       return;

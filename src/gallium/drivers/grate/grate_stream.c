@@ -42,6 +42,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #include "host1x01_hardware.h"
 #include "hw_host1x01_uclass.h"
@@ -116,8 +117,25 @@ grate_stream_destroy(struct grate_stream *stream)
  * that is reached when operations in the buffer are finished.
  */
 
-int
-grate_stream_flush(struct grate_stream *stream, bool wait)
+/* Drop the open job without submitting it. */
+static void
+stream_drop_job(struct grate_stream *stream)
+{
+   util_dynarray_foreach(&stream->batch_bos, struct grate_bo *, item) {
+      (*item)->open_batch = 0;
+      grate_bo_unref(*item);
+   }
+   util_dynarray_clear(&stream->batch_bos);
+   stream->batch_serial = 0;
+
+   drm_tegra_job_free(stream->job);
+
+   stream->job = NULL;
+   stream->status = GRATE_STREAM_FREE;
+}
+
+static int
+stream_flush_locked(struct grate_stream *stream, bool wait)
 {
    int result = 0;
 
@@ -160,19 +178,23 @@ grate_stream_flush(struct grate_stream *stream, bool wait)
 cleanup:
    assert(result == 0);
 
-   util_dynarray_foreach(&stream->batch_bos, struct grate_bo *, item) {
-      (*item)->open_batch = 0;
-      grate_bo_unref(*item);
-   }
-   util_dynarray_clear(&stream->batch_bos);
-   stream->batch_serial = 0;
-
-   drm_tegra_job_free(stream->job);
-
-   stream->job = NULL;
-   stream->status = GRATE_STREAM_FREE;
+   stream_drop_job(stream);
 
    return result;
+}
+
+int
+grate_stream_flush(struct grate_stream *stream, bool wait)
+{
+   if (!stream)
+      return -1;
+
+   struct grate_device *drm = stream->channel->drm;
+
+   pthread_mutex_lock(&drm->stream_lock);
+   int ret = stream_flush_locked(stream, wait);
+   pthread_mutex_unlock(&drm->stream_lock);
+   return ret;
 }
 
 /*
@@ -184,8 +206,8 @@ cleanup:
  * limit; 0 submits after every draw.
  */
 
-int
-grate_stream_commit(struct grate_stream *stream)
+static int
+stream_commit_locked(struct grate_stream *stream)
 {
    static int max_words = -1;
 
@@ -204,6 +226,17 @@ grate_stream_commit(struct grate_stream *stream)
    return 0;
 }
 
+int
+grate_stream_commit(struct grate_stream *stream)
+{
+   struct grate_device *drm = stream->channel->drm;
+
+   pthread_mutex_lock(&drm->stream_lock);
+   int ret = stream_commit_locked(stream);
+   pthread_mutex_unlock(&drm->stream_lock);
+   return ret;
+}
+
 unsigned
 grate_stream_open_relocs(const struct grate_stream *stream)
 {
@@ -220,8 +253,8 @@ grate_stream_open_relocs(const struct grate_stream *stream)
  * refused by the kernel.
  */
 
-int
-grate_stream_reserve(struct grate_stream *stream, unsigned relocs)
+static int
+stream_reserve_locked(struct grate_stream *stream, unsigned relocs)
 {
    if (!stream->batching || stream->status != GRATE_STREAM_READY)
       return 0;
@@ -233,6 +266,17 @@ grate_stream_reserve(struct grate_stream *stream, unsigned relocs)
    if (grate_stream_open_relocs(stream) + relocs > GRATE_BATCH_MAX_RELOCS)
       return grate_stream_flush(stream, false);
    return 0;
+}
+
+int
+grate_stream_reserve(struct grate_stream *stream, unsigned relocs)
+{
+   struct grate_device *drm = stream->channel->drm;
+
+   pthread_mutex_lock(&drm->stream_lock);
+   int ret = stream_reserve_locked(stream, relocs);
+   pthread_mutex_unlock(&drm->stream_lock);
+   return ret;
 }
 
 struct grate_state_mark
@@ -353,8 +397,8 @@ grate_stream_wait_last(struct grate_stream *stream, uint32_t **ptrp)
  * function blocks until the stream buffer is ready for use.
  */
 
-int
-grate_stream_begin(struct grate_stream *stream, uint32_t **ptrp)
+static int
+stream_begin_locked(struct grate_stream *stream, uint32_t **ptrp)
 {
    int ret;
 
@@ -418,6 +462,25 @@ grate_stream_begin(struct grate_stream *stream, uint32_t **ptrp)
    }
 
    return 0;
+}
+
+/* The device lock stays held until grate_stream_end() (or
+ * grate_stream_abort()); an error releases it. */
+int
+grate_stream_begin(struct grate_stream *stream, uint32_t **ptrp)
+{
+   if (!stream) {
+      grate_loge("No stream\n");
+      return -1;
+   }
+
+   struct grate_device *drm = stream->channel->drm;
+
+   pthread_mutex_lock(&drm->stream_lock);
+   int ret = stream_begin_locked(stream, ptrp);
+   if (ret != 0)
+      pthread_mutex_unlock(&drm->stream_lock);
+   return ret;
 }
 
 static int
@@ -518,8 +581,8 @@ int grate_stream_push_sync_cond(struct grate_stream *stream, uint32_t **ptrp,
  * marking end of stream.
  */
  
-int
-grate_stream_end(struct grate_stream *stream, uint32_t **ptrp)
+static int
+stream_end_locked(struct grate_stream *stream, uint32_t **ptrp)
 {
    int ret;
 
@@ -557,6 +620,51 @@ grate_stream_end(struct grate_stream *stream, uint32_t **ptrp)
    stream->status = GRATE_STREAM_READY;
 
    return 0;
+}
+
+int
+grate_stream_end(struct grate_stream *stream, uint32_t **ptrp)
+{
+   /* only a stream in CONSTRUCT holds the device lock, from its begin */
+   const bool open = stream && stream->status == GRATE_STREAM_CONSTRUCT;
+   struct grate_device *drm = open ? stream->channel->drm : NULL;
+   int ret = stream_end_locked(stream, ptrp);
+
+   if (open)
+      pthread_mutex_unlock(&drm->stream_lock);
+   return ret;
+}
+
+/*
+ * grate_stream_abort(stream, relocs_before, drop_job)
+ *
+ * Give up a draw after grate_stream_begin(), without grate_stream_end(): the
+ * relocations it added go, the words were never committed, and the state
+ * the draw cached was never sent. With drop_job, or when the draw opened
+ * the job, the job goes too. Releases the device lock.
+ */
+
+void
+grate_stream_abort(struct grate_stream *stream, unsigned relocs_before,
+                   bool drop_job)
+{
+   if (!stream || stream->status != GRATE_STREAM_CONSTRUCT)
+      return;
+
+   struct grate_device *drm = stream->channel->drm;
+
+   if (stream->batching && !drop_job &&
+       stream->pushbuf->ptr != stream->pushbuf->start) {
+      stream->job->num_buffers = relocs_before;
+      stream->state_serial = 0;
+      stream->status = GRATE_STREAM_READY;
+   } else {
+      if (drm->batch_stream == stream)
+         drm->batch_stream = NULL;
+      stream_drop_job(stream);
+   }
+
+   pthread_mutex_unlock(&drm->stream_lock);
 }
 
 /*

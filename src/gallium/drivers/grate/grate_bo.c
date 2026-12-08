@@ -205,7 +205,7 @@ int
 grate_bo_wait(struct grate_bo *bo)
 {
    static int logging = -1;
-   struct grate_stream *batch = bo->drm->batch_stream;
+   struct grate_stream *batch;
    const char *why = grate_bo_wait_why ? grate_bo_wait_why : "other";
    unsigned long long t0 = 0, t1 = 0, t2 = 0;
    bool flushed = false, blocked = false;
@@ -217,17 +217,24 @@ grate_bo_wait(struct grate_bo *bo)
    if (logging)
       t0 = wait_now_us();
 
-   /* The draws that use the BO may still sit in the open job */
+   /* The draws that use the BO may still sit in the open job. Another
+    * thread can be building it: the lock waits for its draw to end. */
+   pthread_mutex_lock(&bo->drm->stream_lock);
+   batch = bo->drm->batch_stream;
    if (bo->open_batch && batch && batch->batch_serial == bo->open_batch) {
       if (batch->status != GRATE_STREAM_READY) {
+         pthread_mutex_unlock(&bo->drm->stream_lock);
          grate_bo_loge(bo, "wait on a BO of the job being built\n");
          return -EBUSY;
       }
       int err = grate_stream_flush(batch, false);
-      if (err)
+      if (err) {
+         pthread_mutex_unlock(&bo->drm->stream_lock);
          return err;
+      }
       flushed = true;
    }
+   pthread_mutex_unlock(&bo->drm->stream_lock);
    if (logging)
       t1 = wait_now_us();
    if (bo->pending_channel) {

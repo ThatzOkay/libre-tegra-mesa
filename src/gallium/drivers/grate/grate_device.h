@@ -42,6 +42,13 @@ struct grate_device {
 
    pthread_mutex_t bo_map_lock;
    struct util_sparse_array bo_map;
+
+   /* Serialises the recording and submission of jobs between the contexts
+    * (threads) of the process: a Qt Quick shell renders every window from
+    * its own thread, and they share batch_stream below. Held from
+    * grate_stream_begin() to grate_stream_end(), and around every flush.
+    * Recursive: a flush can wait for a BO, which can flush again. */
+   pthread_mutex_t stream_lock;
    
    /* The stream whose job is still open (see grate_stream_begin()), and the
     * serial of the last job opened. Only one job is open at a time. */

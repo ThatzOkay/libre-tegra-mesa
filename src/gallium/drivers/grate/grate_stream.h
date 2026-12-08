@@ -119,6 +119,11 @@ grate_stream_end(struct grate_stream *stream, uint32_t **ptrp);
 int
 grate_stream_flush(struct grate_stream *stream, bool wait);
 
+/* Give up a draw after grate_stream_begin(): see grate_stream.c. */
+void
+grate_stream_abort(struct grate_stream *stream, unsigned relocs_before,
+                   bool drop_job);
+
 /* After the draw's grate_stream_end(): submit the open job if it is full. */
 int
 grate_stream_commit(struct grate_stream *stream);
