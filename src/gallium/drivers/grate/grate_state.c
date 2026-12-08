@@ -1177,7 +1177,10 @@ grate_prepare_textures(struct grate_context *ctx)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->sampler_views); i++) {
       struct pipe_sampler_view *view = ctx->sampler_views[i];
-      if (!view || !ctx->samplers[i])
+      /* GL leaves textures bound to units the program does not sample (a
+       * cube map of an earlier draw, say): only the program's units count */
+      if (!view || !ctx->samplers[i] ||
+          !(ctx->fshader->samplers_used & BITFIELD_BIT(i)))
          continue;
       if (view->target != PIPE_TEXTURE_2D || view->u.tex.first_level ||
           grate_pixel_format(view->format) < 0) {
@@ -1235,7 +1238,7 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
    for (unsigned i = 0; i < 16; i++) {
       struct pipe_sampler_view *view = ctx->sampler_views[i];
       struct pipe_sampler_state *sampler = ctx->samplers[i];
-      if (!view || !sampler)
+      if (!view || !sampler || !(ctx->fshader->samplers_used & BITFIELD_BIT(i)))
          continue;
       struct grate_resource *res = grate_resource(view->texture);
       bool pot_layout = util_is_power_of_two_or_zero(res->b.width0) &&

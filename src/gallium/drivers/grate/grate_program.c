@@ -1994,6 +1994,12 @@ grate_create_fs_state(struct pipe_context *pcontext,
       fprintf(stderr, "\n");
    }
 
+   {
+      struct tgsi_shader_info info;
+      tgsi_scan_shader(so->base.tokens, &info);
+      so->samplers_used = info.samplers_declared;
+   }
+
    if (!grate_compile_fs(context, so, &output)) {
       grate_report_compile_error(template, "the fragment program is too "
                                            "large or uses something the "
@@ -2031,6 +2037,7 @@ grate_fragment_dual_variant(struct grate_context *context,
 
    /* shares the tokens; the variant never frees them */
    variant->base = shader->base;
+   variant->samplers_used = shader->samplers_used;
    variant->output = *output;
    if (!grate_compile_fs(context, variant, output)) {
       grate_loge("cannot compile the dual-source variant of the "
