@@ -99,17 +99,42 @@ grate_context_flush(struct pipe_context *pcontext,
    struct grate_context *context = grate_context(pcontext);
    if (drm_trace_level())
       fprintf(stderr, "grate-drm: flush flags 0x%x\n", (unsigned)flags);
-   /* the draws recorded since the last submit go to the GPU first */
-   int err = grate_stream_flush(&context->gr3d->stream, false);
-   if (!err)
-      err = drm_tegra_channel_drain(context->gr3d->stream.channel);
+   int err;
+
+   /*
+    * Like NVIDIA's NvRmStreamFlush: wait for the job of the previous flush
+    * (it is what frees its buffers), submit the open job and return without
+    * waiting for it. Whoever needs the result waits on its fence, or on the
+    * buffer (grate_bo_wait).
+    */
+   err = drm_tegra_channel_drain(context->gr3d->stream.channel);
    if (!err)
       err = drm_tegra_channel_drain(context->gr2d->stream.channel);
+   if (!err)
+      err = grate_stream_flush(&context->gr3d->stream, false);
    if (err)
-      grate_loge("context drain failed: %d\n", err);
-   /* Work is complete on return; there is no outstanding pipe fence. */
-   if (pfence)
-      *pfence = NULL;
+      grate_loge("context flush failed: %d\n", err);
+
+   if (pfence) {
+      struct grate_fence *fence = CALLOC_STRUCT(grate_fence);
+
+      if (fence) {
+         pipe_reference_init(&fence->reference, 1);
+         if (drm_tegra_channel_pending_fence(context->gr3d->stream.channel,
+                                             &fence->jobs[fence->count]))
+            fence->count++;
+         if (drm_tegra_channel_pending_fence(context->gr2d->stream.channel,
+                                             &fence->jobs[fence->count]))
+            fence->count++;
+      }
+      /* NULL means complete, which only a failed allocation may claim */
+      struct pipe_screen *pscreen = context->base.screen;
+      pscreen->fence_reference(pscreen, pfence,
+                               (struct pipe_fence_handle *)fence);
+      if (fence)
+         pscreen->fence_reference(pscreen,
+                                  (struct pipe_fence_handle **)&fence, NULL);
+   }
 }
 
 struct pipe_context *

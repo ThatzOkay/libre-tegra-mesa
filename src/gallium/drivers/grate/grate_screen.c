@@ -78,11 +78,7 @@ grate_screen_init_caps(struct grate_screen *screen)
 
    u_init_pipe_screen_caps(&screen->base, 1);
 
-   /*
-    * No upload throttling: it waits on the fence of an earlier flush, and
-    * grate_context_flush() returns none because it drains the channels
-    * before it returns.
-    */
+   /* No upload throttling. */
    caps->max_texture_upload_memory_budget = 0;
 
    /*
@@ -439,17 +435,31 @@ grate_screen_fence_reference(struct pipe_screen *pscreen,
                              struct pipe_fence_handle **ptr,
                              struct pipe_fence_handle *fence)
 {
-   grate_unimplemented();
+   struct grate_fence **old = (struct grate_fence **)ptr;
+
+   if (pipe_reference(*old ? &(*old)->reference : NULL,
+                      fence ? &((struct grate_fence *)fence)->reference
+                            : NULL))
+      FREE(*old);
+   *old = (struct grate_fence *)fence;
 }
 
 static bool
 grate_screen_fence_finish(struct pipe_screen *screen,
                           struct pipe_context *ctx,
-                          struct pipe_fence_handle *fence,
+                          struct pipe_fence_handle *pfence,
                           uint64_t timeout)
 {
-   grate_unimplemented();
-   return false;
+   struct grate_fence *fence = (struct grate_fence *)pfence;
+
+   /* waits are bounded like the other waits of the driver */
+   if (timeout > 1000000000UL)
+      timeout = 1000000000UL;
+   for (unsigned i = 0; i < fence->count; i++) {
+      if (drm_tegra_fence_wait(&fence->jobs[i], timeout, "fence"))
+         return false;
+   }
+   return true;
 }
 
 static const uint64_t grate_available_modifiers[] = {
