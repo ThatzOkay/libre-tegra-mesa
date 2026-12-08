@@ -1114,6 +1114,13 @@ link_src(const struct grate_vertex_shader_state *vs, uint32_t src,
 {
    if (key == GRATE_LINK_KEY_NONE)
       return src;
+   /* gl_PointCoord: the setup unit makes s and t across the point in the
+    * first two components (no vertex export has it) */
+   if (key == GRATE_LINK_KEY(TGSI_SEMANTIC_PCOORD, 0))
+      return (src & ~(TGR3D_SU_INST_EVEN_P0_POINT__MASK |
+                      TGR3D_SU_INST_EVEN_P1_POINT__MASK)) |
+             TGR3D_SU_INST_EVEN_P0_POINT(TGR3D_POINT_S) |
+             TGR3D_SU_INST_EVEN_P1_POINT(TGR3D_POINT_T);
    for (unsigned i = 0; i < GRATE_VP_MAX_EXPORTS; i++) {
       if (vs->export_key[i] == key)
          return (src & ~TGR3D_SU_INST_EVEN_VC_ROW__MASK) |
