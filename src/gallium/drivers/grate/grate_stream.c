@@ -27,6 +27,7 @@
 
 #include "drm-uapi/tegra_drm.h"
 #include "util/set.h"
+#include "util/os_time.h"
 #include "util/u_dynarray.h"
 #include <linux/errno.h>
 #include <linux/types.h>
@@ -158,12 +159,22 @@ stream_flush_locked(struct grate_stream *stream, bool wait)
       goto cleanup;
    }
 
+   unsigned job_words = stream->pushbuf->ptr - stream->pushbuf->start;
+
    GRATE_PROF_ENTER(GRATE_PROF_SUBMIT);
    result = drm_tegra_job_submit(stream->job, NULL);
    GRATE_PROF_LEAVE();
    if (grate_prof_sync && result == 0) {
       /* GRATE_PROF=2: wait for each job, so the drain row is GPU time */
+      int64_t start = os_time_get_nano();
+
       drm_tegra_channel_drain(stream->channel);
+      if (grate_prof_jobs)
+         fprintf(stderr, "grate-job: ch %p words %u bos %u gpu %.3f ms\n",
+                 (void *)stream->channel, job_words,
+                 util_dynarray_num_elements(&stream->batch_bos,
+                                            struct grate_bo *),
+                 (os_time_get_nano() - start) / 1e6);
    }
    if (result != 0) {
       grate_loge("drm_tegra_job_submit() failed %d\n", result);
