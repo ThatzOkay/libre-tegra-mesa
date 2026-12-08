@@ -161,6 +161,10 @@ stream_flush_locked(struct grate_stream *stream, bool wait)
    GRATE_PROF_ENTER(GRATE_PROF_SUBMIT);
    result = drm_tegra_job_submit(stream->job, NULL);
    GRATE_PROF_LEAVE();
+   if (grate_prof_sync && result == 0) {
+      /* GRATE_PROF=2: wait for each job, so the drain row is GPU time */
+      drm_tegra_channel_drain(stream->channel);
+   }
    if (result != 0) {
       grate_loge("drm_tegra_job_submit() failed %d\n", result);
       result = -1;

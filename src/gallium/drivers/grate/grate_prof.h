@@ -26,6 +26,7 @@ enum grate_prof_id {
 };
 
 extern bool grate_prof_on;
+extern bool grate_prof_sync;
 
 void grate_prof_init(void);
 void grate_prof_enter(enum grate_prof_id id);

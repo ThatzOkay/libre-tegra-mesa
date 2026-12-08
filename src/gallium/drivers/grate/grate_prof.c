@@ -26,6 +26,7 @@
 #include "grate_prof.h"
 
 bool grate_prof_on;
+bool grate_prof_sync;
 
 #define MAX_DEPTH 8
 
@@ -70,6 +71,7 @@ grate_prof_init(void)
    if (!env || !*env || env[0] == '0')
       return;
    grate_prof_on = true;
+   grate_prof_sync = env[0] == '2';
 }
 
 static void
