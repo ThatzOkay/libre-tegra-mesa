@@ -193,6 +193,18 @@ grate_set_viewport_states(struct pipe_context *pcontext,
    context->guardband[3] = u_bitcast_f2u(6.99);
 
    context->y_invert = viewports[0].scale[1] < 0.0f;
+
+   /* The guard band lets the hardware rasterize far outside the viewport
+    * instead of clipping to it, so the pixels outside the viewport have to
+    * be cut by the scissor (see emit_scissor()). Without it, a primitive
+    * that is bigger than its viewport, such as the single oversized
+    * triangle DOSBox Staging and others draw for a letterboxed image,
+    * spills over the borders. */
+   context->viewport_minx = floorf(viewports[0].translate[0] - scale_x);
+   context->viewport_maxx = ceilf(viewports[0].translate[0] + scale_x);
+   context->viewport_miny = floorf(viewports[0].translate[1] - scale_y);
+   context->viewport_maxy = ceilf(viewports[0].translate[1] + scale_y);
+   context->has_viewport = true;
 }
 
 static void
@@ -705,24 +717,40 @@ emit_render_targets(struct grate_context *context, uint32_t **ptrp)
 static void
 emit_scissor(struct grate_context *context, uint32_t **ptrp)
 {
-   struct grate_stream *stream = &context->gr3d->stream;
-   if (!context->rast->base.scissor) {
-      grate_stream_push_words(stream, ptrp, context->no_scissor, 3, 0);
-      return;
+   /* Gallium scissor coordinates already use the framebuffer's orientation;
+    * do not invert them again for a negative viewport Y scale. The
+    * viewport rectangle is in the same space. The scissor is always the
+    * framebuffer, cut to the viewport (the guard band does not clip, see
+    * grate_set_viewport_states()) and to the scissor state when enabled.
+    */
+   int width = context->framebuffer.base.width;
+   int height = context->framebuffer.base.height;
+   int minx = 0, miny = 0, maxx = width, maxy = height;
+
+   if (context->has_viewport) {
+      minx = MAX2(context->viewport_minx, 0);
+      miny = MAX2(context->viewport_miny, 0);
+      maxx = MIN2(context->viewport_maxx, width);
+      maxy = MIN2(context->viewport_maxy, height);
    }
 
-   /* Gallium scissor coordinates already use the framebuffer's orientation;
-    * do not invert them again for a negative viewport Y scale.
-    */
-   const struct pipe_scissor_state *s = &context->scissor;
-   unsigned width = context->framebuffer.base.width;
-   unsigned height = context->framebuffer.base.height;
+   if (context->rast->base.scissor) {
+      const struct pipe_scissor_state *s = &context->scissor;
+      minx = MAX2(minx, (int)s->minx);
+      miny = MAX2(miny, (int)s->miny);
+      maxx = MIN2(maxx, (int)s->maxx);
+      maxy = MIN2(maxy, (int)s->maxy);
+   }
+   maxx = MAX2(maxx, 0);
+   maxy = MAX2(maxy, 0);
+   minx = MIN2(minx, maxx);
+   miny = MIN2(miny, maxy);
+
    GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_SCISSOR_X, 2));
-   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_SCISSOR_X_MIN(MIN2(s->minx, width)) |
-                                TGR3D_SU_SCISSOR_X_MAX(MIN2(s->maxx, width)));
-   GRATE_PUSHBUF_WORD(*ptrp,
-                      TGR3D_SU_SCISSOR_Y_MIN(MIN2(s->miny, height)) |
-                         TGR3D_SU_SCISSOR_Y_MAX(MIN2(s->maxy, height)));
+   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_SCISSOR_X_MIN(minx) |
+                                TGR3D_SU_SCISSOR_X_MAX(maxx));
+   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_SCISSOR_Y_MIN(miny) |
+                                TGR3D_SU_SCISSOR_Y_MAX(maxy));
 }
 
 static void

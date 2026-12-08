@@ -78,6 +78,9 @@ struct grate_context {
    uint32_t no_scissor[3];
    uint32_t viewport[10];
    float viewport_z_scale, viewport_z_translate;
+   /* viewport rectangle in framebuffer pixels, for the scissor */
+   int viewport_minx, viewport_miny, viewport_maxx, viewport_maxy;
+   bool has_viewport;
    uint32_t guardband[4];
    bool y_invert;
 };
