@@ -5,11 +5,18 @@
  * scopes inside it, so the lines of the report add up to the time spent in
  * the driver. What is left of the wall clock is the application, the state
  * tracker and the compositor. A report goes to stderr about once a second.
+ *
+ * The state is per thread: a compositor or shell renders from several
+ * threads, and one shared scope stack mixes their times (a thread blocked in
+ * a flush would be booked to whatever scope another thread had open). Each
+ * thread reports its own windows, the header line ends with its tid.
  */
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
@@ -28,7 +35,7 @@ struct scope {
    int64_t child;
 };
 
-static struct {
+static __thread struct {
    struct scope stack[MAX_DEPTH];
    unsigned depth;
    int64_t self[GRATE_PROF_COUNT];
@@ -37,8 +44,7 @@ static struct {
    uint64_t frames;
    uint64_t draws;
    uint64_t vertices;
-   uint64_t total_frames;
-   int64_t first_report;
+   unsigned tid;
 } prof;
 
 static const char *const names[GRATE_PROF_COUNT] = {
@@ -64,7 +70,6 @@ grate_prof_init(void)
    if (!env || !*env || env[0] == '0')
       return;
    grate_prof_on = true;
-   prof.window_start = os_time_get_nano();
 }
 
 static void
@@ -79,9 +84,9 @@ report(int64_t now)
 
    fprintf(stderr,
            "grate-prof: %.2f s  %.1f fps  %" PRIu64 " draws (%.0f/frame)  "
-           "%" PRIu64 " vertices\n",
+           "%" PRIu64 " vertices  tid %u\n",
            wall, prof.frames / wall, prof.draws, prof.draws / frames,
-           prof.vertices);
+           prof.vertices, prof.tid);
    fprintf(stderr, "grate-prof:   %-24s %9s %7s %9s\n", "", "ms/frame",
            "%wall", "calls");
    for (unsigned i = 0; i < GRATE_PROF_COUNT; i++) {
@@ -111,6 +116,10 @@ grate_prof_enter(enum grate_prof_id id)
 {
    if (prof.depth >= MAX_DEPTH)
       return;
+   if (!prof.tid) {
+      prof.tid = syscall(SYS_gettid);
+      prof.window_start = os_time_get_nano();
+   }
    struct scope *s = &prof.stack[prof.depth++];
 
    s->id = id;
@@ -166,10 +175,8 @@ w_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    grate_prof_enter(GRATE_PROF_FLUSH);
    orig.flush(pipe, fence, flags);
    grate_prof_leave();
-   if (flags & PIPE_FLUSH_END_OF_FRAME) {
+   if (flags & PIPE_FLUSH_END_OF_FRAME)
       prof.frames++;
-      prof.total_frames++;
-   }
 }
 
 static void
