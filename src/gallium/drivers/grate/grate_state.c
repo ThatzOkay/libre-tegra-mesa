@@ -1370,10 +1370,22 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
    *ptrp = ptr;
 }
 
+/* SU_LINE_WIDTH_2 is half the width of a line, in pixels (the draw setup
+ * writes 0.5 for one-pixel lines). */
+static void
+emit_line_width(struct grate_context *context, uint32_t **ptrp)
+{
+   float width = MAX2(context->rast->base.line_width, 1.0f);
+
+   GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_LINE_WIDTH_2, 1));
+   GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(width * 0.5f));
+}
+
 void
 grate_emit_state(struct grate_context *context, uint32_t **ptrp)
 {
    emit_render_targets(context, ptrp);
+   emit_line_width(context, ptrp);
    emit_viewport(context, ptrp);
    emit_guardband(context, ptrp);
    emit_scissor(context, ptrp);
