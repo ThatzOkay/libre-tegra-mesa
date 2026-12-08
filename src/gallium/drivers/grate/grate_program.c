@@ -122,11 +122,32 @@ grate_report_compile_error(const struct pipe_shader_state *template,
  *
  *    TRUNC d, x  ->  FLR t, |x|;  CMP d, x, -t, t     (x < 0 ? -t : t)
  *    CEIL  d, x  ->  FLR t, -x;   MOV d, -t
+ *
+ * An LRP can read one varying only (one interpolation per packet), and
+ * only unswizzled (in the channels it writes): an operand that reads a
+ * second varying, or a varying with a swizzle (such as three floats packed
+ * in one varying), is copied to a temporary first.
  */
 struct grate_fs_tgsi_transform_context {
    struct tgsi_transform_context base;
    unsigned next_temp;
 };
+
+/* Whether a and b read the same components in the channels of mask. */
+static bool
+same_swizzle(const struct tgsi_src_register *a,
+             const struct tgsi_src_register *b, unsigned mask)
+{
+   const unsigned sa[4] = {a->SwizzleX, a->SwizzleY, a->SwizzleZ,
+                           a->SwizzleW};
+   const unsigned sb[4] = {b->SwizzleX, b->SwizzleY, b->SwizzleZ,
+                           b->SwizzleW};
+   for (unsigned c = 0; c < 4; c++) {
+      if ((mask & (1 << c)) && sa[c] != sb[c])
+         return false;
+   }
+   return true;
+}
 
 static void
 grate_fs_tgsi_transform_instruction(struct tgsi_transform_context *ctx,
@@ -135,6 +156,44 @@ grate_fs_tgsi_transform_instruction(struct tgsi_transform_context *ctx,
    struct grate_fs_tgsi_transform_context *gctx =
       (struct grate_fs_tgsi_transform_context *)ctx;
    const unsigned opcode = inst->Instruction.Opcode;
+
+   if (opcode == TGSI_OPCODE_LRP) {
+      static const struct tgsi_src_register identity = {
+         .SwizzleX = TGSI_SWIZZLE_X,
+         .SwizzleY = TGSI_SWIZZLE_Y,
+         .SwizzleZ = TGSI_SWIZZLE_Z,
+         .SwizzleW = TGSI_SWIZZLE_W,
+      };
+      const unsigned mask = inst->Dst[0].Register.WriteMask;
+      int input = -1;
+      for (unsigned i = 0; i < 3; i++) {
+         struct tgsi_full_src_register *src = &inst->Src[i];
+         if (src->Register.File != TGSI_FILE_INPUT)
+            continue;
+         if ((input < 0 || input == src->Register.Index) &&
+             same_swizzle(&src->Register, &identity, mask)) {
+            input = src->Register.Index;
+            continue;
+         }
+         const unsigned temp = gctx->next_temp++;
+         tgsi_transform_temp_decl(ctx, temp);
+         struct tgsi_full_instruction mov = tgsi_default_full_instruction();
+         mov.Instruction.Opcode = TGSI_OPCODE_MOV;
+         mov.Instruction.NumDstRegs = 1;
+         mov.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+         mov.Dst[0].Register.Index = temp;
+         mov.Dst[0].Register.WriteMask = TGSI_WRITEMASK_XYZW;
+         mov.Instruction.NumSrcRegs = 1;
+         tgsi_transform_src_reg_xyzw(&mov.Src[0], TGSI_FILE_INPUT,
+                                     src->Register.Index);
+         ctx->emit_instruction(ctx, &mov);
+         /* keep the swizzle and the modifiers of the operand */
+         src->Register.File = TGSI_FILE_TEMPORARY;
+         src->Register.Index = temp;
+      }
+      ctx->emit_instruction(ctx, inst);
+      return;
+   }
 
    if (opcode != TGSI_OPCODE_TRUNC && opcode != TGSI_OPCODE_CEIL) {
       ctx->emit_instruction(ctx, inst);
@@ -188,7 +247,8 @@ grate_fs_tgsi_transform(const struct tgsi_token *tokens_in)
    tgsi_scan_shader(tokens_in, &info);
 
    const unsigned count = info.opcode_count[TGSI_OPCODE_TRUNC] +
-                          info.opcode_count[TGSI_OPCODE_CEIL];
+                          info.opcode_count[TGSI_OPCODE_CEIL] +
+                          info.opcode_count[TGSI_OPCODE_LRP];
    if (!count)
       return NULL;
 
@@ -196,9 +256,9 @@ grate_fs_tgsi_transform(const struct tgsi_token *tokens_in)
    ctx.base.transform_instruction = grate_fs_tgsi_transform_instruction;
    ctx.next_temp = info.file_max[TGSI_FILE_TEMPORARY] + 1;
 
-   /* per rewrite: a temporary declaration and one more instruction */
+   /* per rewrite: temporary declarations and up to two instructions */
    return tgsi_transform_shader(tokens_in,
-                                tgsi_num_tokens(tokens_in) + count * 24,
+                                tgsi_num_tokens(tokens_in) + count * 40,
                                 &ctx.base);
 }
 
