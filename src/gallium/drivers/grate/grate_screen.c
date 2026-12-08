@@ -496,6 +496,16 @@ static const nir_shader_compiler_options grate_base_compiler_options = {
    .no_integers = true,
 };
 
+/* The fragment unit has SFU SIN and COS, but their argument format (the
+ * PRESIN/PRECOS steps) is not known; until it is, NIR's polynomial from
+ * FRC and multiply-adds stands in. */
+static const nir_shader_compiler_options grate_fragment_compiler_options = {
+   .max_unroll_iterations = 32,
+   .lower_fdiv = true,
+   .no_integers = true,
+   .lower_sincos = true,
+};
+
 static bool
 grate_screen_is_dmabuf_modifier_supported(struct pipe_screen *pscreen,
                                           uint64_t modifier,
@@ -546,7 +556,7 @@ grate_screen_create(int fd)
    screen->base.is_dmabuf_modifier_supported = grate_screen_is_dmabuf_modifier_supported;
    
    screen->base.nir_options[MESA_SHADER_VERTEX] = &grate_base_compiler_options;
-   screen->base.nir_options[MESA_SHADER_FRAGMENT] = &grate_base_compiler_options;
+   screen->base.nir_options[MESA_SHADER_FRAGMENT] = &grate_fragment_compiler_options;
 
    /* fence functions */
    screen->base.fence_reference = grate_screen_fence_reference;
