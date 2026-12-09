@@ -86,10 +86,14 @@ grate_add_render_target(struct grate_context *context,
    struct grate_resource *res = grate_resource(ref->texture);
    uint32_t rt_params;
 
+   /* The S8 plane that follows the depth plane in the same buffer, or the
+    * whole buffer of a stencil-only format. */
+   const bool stencil_only = stencil_plane && !res->stencil_offset;
+
    if (stencil_plane) {
-      /* The S8 plane that follows the depth plane in the same buffer. */
       rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(TGR3D_SURF_FORMAT_S8);
-      rt_params |= TGR3D_GLOBAL_SURFDESC_ARRAY_STRIDE(res->stencil_pitch);
+      rt_params |= TGR3D_GLOBAL_SURFDESC_ARRAY_STRIDE(
+         stencil_only ? res->level_pitch[ref->level] : res->stencil_pitch);
    } else {
       bool swap_rb;
       rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(
@@ -104,7 +108,8 @@ grate_add_render_target(struct grate_context *context,
    context->framebuffer.rt_params[slot] = rt_params;
    context->framebuffer.rt_bos[slot] = res->bo;
    context->framebuffer.rt_offsets[slot] =
-      stencil_plane ? res->stencil_offset : res->level_offset[ref->level];
+      stencil_plane && !stencil_only ? res->stencil_offset
+                                     : res->level_offset[ref->level];
    context->framebuffer.rt_mask |= 1u << slot;
    context->framebuffer.num_rts =
       MAX2(context->framebuffer.num_rts, slot + 1);
@@ -133,9 +138,18 @@ grate_set_framebuffer_state(struct pipe_context *pcontext,
    }
    
    if (framebuffer->zsbuf.texture) {
-      grate_add_render_target(context, &framebuffer->zsbuf, 0, false);
+      /* A stencil-only buffer (GL_STENCIL_INDEX8) is only the stencil
+       * target: bound as the depth target too, its stencil test never
+       * ran. */
+      const bool stencil_only =
+         !util_format_has_depth(
+            util_format_description(framebuffer->zsbuf.format));
 
-      if (grate_resource(framebuffer->zsbuf.texture)->stencil_offset) {
+      if (!stencil_only)
+         grate_add_render_target(context, &framebuffer->zsbuf, 0, false);
+
+      if (stencil_only ||
+          grate_resource(framebuffer->zsbuf.texture)->stencil_offset) {
          /* Windows puts colour output n > 0 at slot n + 4 to keep slot 2 for
           * stencil; we use n + 1, so a second colour buffer would share the
           * slot. OpenGL ES 2 has one colour buffer: give up stencil rather
