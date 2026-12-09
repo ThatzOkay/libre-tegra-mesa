@@ -436,7 +436,9 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
          }
       }
       if (instr->tex & (1 << 10)) {
-         if (instr->tex & 0x10) {
+         /* a biased fetch (bit 12) also reads the bias register, which this
+          * layout does not model: the old layout places it */
+         if (instr->tex & (0x10 | (1 << 12))) {
             ok = false;
             break;
          }

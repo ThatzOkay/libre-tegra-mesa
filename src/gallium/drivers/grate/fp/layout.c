@@ -371,6 +371,12 @@ lo_units(struct lo_eval *e, const struct fp_instr *instr,
       lo_unit_read_step = sequential ? -1 : (int)step;
       uint64_t x = lo_read_fp20(e, cbase + 0, gfirst, round, false);
       uint64_t y = lo_read_fp20(e, cbase + 1, gfirst, round, false);
+      /* bit 12: TXB, the bias is in the other pair's second register (R3
+       * with the coordinates in R0/R1) */
+      uint64_t bias = 0;
+      if (instr->tex & (1 << 12))
+         bias = lo_read_fp20(e, cbase == base ? base + 3 : base + 1, gfirst,
+                             round, false);
       lo_unit_read_step = -1;
       lo_write_unit = true;
       lo_write_step = step;
@@ -380,8 +386,8 @@ lo_units(struct lo_eval *e, const struct fp_instr *instr,
                  (unsigned)y);
       for (unsigned c = 0; c < 4; c++) {
          /* the register source is not part of what the fetch computes */
-         uint64_t a[] = {0x7e5, instr->tex & 0x3cf, x, y, c};
-         lo_write(e, (rbase + c / 2) * 2 + c % 2, mixn(5, a), 1, gfirst,
+         uint64_t a[] = {0x7e5, instr->tex & 0x13cf, x, y, c, bias};
+         lo_write(e, (rbase + c / 2) * 2 + c % 2, mixn(6, a), 1, gfirst,
                   gfirst, round);
       }
    }
