@@ -5,6 +5,7 @@
 #include "util/u_memory.h"
 
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "nir/nir_to_tgsi.h"
 
 #include "tgsi/tgsi_dump.h"
@@ -2130,6 +2131,78 @@ grate_compile_fs(struct grate_context *context,
    return true;
 }
 
+/*
+ * Cube maps are fetched as a 2D array of their six faces. The texture unit
+ * takes the layer in the third coordinate, but does not pick the face of a
+ * direction (the descriptor's CUBEMAP bit only maps the coordinates from
+ * [-1, 1], measured on the tablet), so the program does: the major axis
+ * gives the face and the divisor, and the GL cube map table the face's s
+ * and t.
+ */
+static bool
+grate_nir_lower_cube_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || tex->is_array)
+      return false;
+   const int index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (index < 0)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *dir = tex->src[index].src.ssa;
+   nir_def *x = nir_channel(b, dir, 0);
+   nir_def *y = nir_channel(b, dir, 1);
+   nir_def *z = nir_channel(b, dir, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_fge(b, ay, az); /* when not x */
+   nir_def *pos_x = nir_fge_imm(b, x, 0.0);
+   nir_def *pos_y = nir_fge_imm(b, y, 0.0);
+   nir_def *pos_z = nir_fge_imm(b, z, 0.0);
+
+   /*  face  sc   tc   ma
+    *  +x    -z   -y   x
+    *  -x    +z   -y   x
+    *  +y    +x   +z   y
+    *  -y    +x   -z   y
+    *  +z    +x   -y   z
+    *  -z    -x   -y   z
+    */
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+   nir_def *sc =
+      nir_bcsel(b, is_x, nir_bcsel(b, pos_x, nir_fneg(b, z), z),
+                nir_bcsel(b, is_y, x, nir_bcsel(b, pos_z, x, nir_fneg(b, x))));
+   nir_def *tc =
+      nir_bcsel(b, is_x, nir_fneg(b, y),
+                nir_bcsel(b, is_y, nir_bcsel(b, pos_y, z, nir_fneg(b, z)),
+                          nir_fneg(b, y)));
+   nir_def *face = nir_bcsel(
+      b, is_x, nir_bcsel(b, pos_x, nir_imm_float(b, 0), nir_imm_float(b, 1)),
+      nir_bcsel(b, is_y,
+                nir_bcsel(b, pos_y, nir_imm_float(b, 2), nir_imm_float(b, 3)),
+                nir_bcsel(b, pos_z, nir_imm_float(b, 4), nir_imm_float(b, 5))));
+   nir_def *half_rcp = nir_fmul_imm(b, nir_frcp(b, ma), 0.5);
+   nir_def *s = nir_fadd_imm(b, nir_fmul(b, sc, half_rcp), 0.5);
+   nir_def *t = nir_fadd_imm(b, nir_fmul(b, tc, half_rcp), 0.5);
+
+   nir_src_rewrite(&tex->src[index].src, nir_vec3(b, s, t, face));
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   tex->coord_components = 3;
+   tex->array_is_lowered_cube = true;
+   return true;
+}
+
+static bool
+grate_nir_lower_cube(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, grate_nir_lower_cube_instr,
+                                       nir_metadata_control_flow, NULL);
+}
+
 static void *
 grate_create_fs_state(struct pipe_context *pcontext,
                       const struct pipe_shader_state *template)
@@ -2151,6 +2224,7 @@ grate_create_fs_state(struct pipe_context *pcontext,
        * compiler does the division in the interpolation unit instead. */
       nir_lower_tex_options lower_txp = {.lower_txp = ~0u};
       nir_lower_tex(template->ir.nir, &lower_txp);
+      grate_nir_lower_cube(template->ir.nir);
       so->base.tokens = nir_to_tgsi(template->ir.nir, pcontext->screen);
       so->base.type = PIPE_SHADER_IR_TGSI;
    }

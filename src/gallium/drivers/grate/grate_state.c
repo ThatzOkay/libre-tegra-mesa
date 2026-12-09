@@ -1220,7 +1220,9 @@ grate_prepare_textures(struct grate_context *ctx)
       if (!view || !ctx->samplers[i] ||
           !(ctx->fshader->samplers_used & BITFIELD_BIT(i)))
          continue;
-      if (view->target != PIPE_TEXTURE_2D || view->u.tex.first_level ||
+      if ((view->target != PIPE_TEXTURE_2D &&
+           view->target != PIPE_TEXTURE_CUBE) ||
+          view->u.tex.first_level ||
           grate_pixel_format(view->format) < 0) {
          if (!ctx->warned_sampler) {
             grate_loge("unsupported sampler view; skipping draw\n");
@@ -1242,7 +1244,9 @@ grate_prepare_textures(struct grate_context *ctx)
       if (res->pitch == pitch ||
           (res->b.height0 == 1 && res->pitch >= row_bytes))
          continue;
-      if (res->pitch < row_bytes)
+      /* the copy below is one layer: a cube map gets the sampler's pitch
+       * when it is created (grate_resource_create()) */
+      if (res->pitch < row_bytes || res->b.target == PIPE_TEXTURE_CUBE)
          return false;
       if (!res->sampler_bo)
          res->sampler_bo =
@@ -1363,6 +1367,16 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
       grate_stream_push_reloc(stream, &ptr,
                               res->sampler_bo ? res->sampler_bo : res->bo,
                               res->sampler_bo ? 0 : res->level_offset[0]);
+      if (res->b.target == PIPE_TEXTURE_CUBE) {
+         /* The program fetches a cube map as a 2D array of its six faces
+          * (grate_nir_lower_cube()): the third coordinate is the layer,
+          * floored and clamped to [0, ARRAY_MAX]; the layers follow each
+          * other 1K-aligned (measured on the tablet). The
+          * CUBEMAP bit only maps the coordinates from [-1, 1], with t
+          * flipped; it does not pick the face. Within a face GL clamps. */
+         lo |= 3;
+         hi |= TGR3D_TEX_TEXDESC_HI_ARRAY_MAX(5);
+      }
       GRATE_PUSHBUF_WORD(ptr,
                          host1x_opcode_incr(REG_TGR3D_TEX_TEXDESC_LO(i), 2));
       GRATE_PUSHBUF_WORD(ptr, lo);

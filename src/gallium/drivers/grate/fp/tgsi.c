@@ -791,12 +791,15 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
    /* TXB: the bias (coord.w) goes to r3 with the coordinates, through the
     * staging packet below (NIR builds a TXB coordinate in a temporary) */
    const bool bias = tgsi->Instruction.Opcode == TGSI_OPCODE_TXB;
-   if (bias && coord->File == TGSI_FILE_INPUT) {
-      fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: TXB of a varying\n");
+   /* a 2D array fetch (the lowered cube maps, see grate_nir_lower_cube())
+    * takes the layer in R2 */
+   const bool layer = tgsi->Texture.Texture == TGSI_TEXTURE_2D_ARRAY;
+   if ((bias || layer) && coord->File == TGSI_FILE_INPUT) {
+      fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: TXB or array fetch of a varying\n");
       fp->allocation_failed = true;
       return;
    }
-   if (tgsi->Texture.Texture != TGSI_TEXTURE_2D) {
+   if (tgsi->Texture.Texture != TGSI_TEXTURE_2D && !layer) {
       /* Refuse the shader like an unimplemented opcode, do not abort. */
       fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: TEX on %s (only 2D)\n",
               tgsi->Texture.Texture < TGSI_TEXTURE_COUNT
@@ -816,7 +819,7 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
    struct fp_instr *interp = CALLOC_STRUCT(fp_instr);
    bool coord_direct[2] = {false, false};
    list_inithead(&interp->link);
-   if (coord->File != TGSI_FILE_INPUT && !bias) {
+   if (coord->File != TGSI_FILE_INPUT && !bias && !layer) {
       retarget_coord_producer(fp, coord, coord_direct);
       if (coord_direct[0] && coord_direct[1]) {
          /* the producer wrote both coordinates into the row itself */
@@ -838,6 +841,15 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
          };
          stage->slots[slot++] =
             fp_alu_sMOV(row, fp_tgsi_src(fp, coord, i, NULL));
+      }
+      if (layer) {
+         struct fp_alu_dst_operand r2 = {
+            .index = 2,
+            .write_low_sub_reg = true,
+            .write_high_sub_reg = true,
+         };
+         stage->slots[slot++] =
+            fp_alu_sMOV(r2, fp_tgsi_src(fp, coord, 2, NULL));
       }
       if (bias) {
          struct fp_alu_dst_operand r3 = {
@@ -870,6 +882,7 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
    struct fp_instr *sample = CALLOC_STRUCT(fp_instr);
    list_inithead(&sample->link);
    sample->tex = (bias ? 1 << 12 : 0) | (1 << 10) | (1 << 5) | sampler->Index;
+   sample->tex_layer = layer;
    if (dst->File == TGSI_FILE_TEMPORARY && fp->texture_rows) {
       list_addtail(&sample->link, &fp->fp_instructions);
       return;

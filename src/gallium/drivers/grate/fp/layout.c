@@ -374,6 +374,9 @@ lo_units(struct lo_eval *e, const struct fp_instr *instr,
       /* bit 12: TXB, the bias is in the other pair's second register (R3
        * with the coordinates in R0/R1) */
       uint64_t bias = 0;
+      if (instr->tex_layer)
+         bias = lo_read_fp20(e, cbase == base ? base + 2 : base, gfirst,
+                             round, false);
       if (instr->tex & (1 << 12))
          bias = lo_read_fp20(e, cbase == base ? base + 3 : base + 1, gfirst,
                              round, false);

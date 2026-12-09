@@ -102,7 +102,7 @@ grate_resource_transfer_map(struct pipe_context *pcontext,
       return NULL;
    }
    ptrans->stride = resource->level_pitch[level];
-   ptrans->layer_stride = ptrans->stride * resource->level_height[level];
+   ptrans->layer_stride = grate_layer_stride(resource, level);
    ret = (uint8_t *)ret + resource->level_offset[level] +
          box->z * ptrans->layer_stride + box->y * ptrans->stride +
          box->x * util_format_get_blocksize(presource->format);
@@ -225,7 +225,9 @@ grate_screen_resource_create(struct pipe_screen *pscreen,
 
    if (template->last_level >= PIPE_MAX_TEXTURE_LEVELS ||
        (template->last_level &&
-        (template->target != PIPE_TEXTURE_2D || template->array_size > 1 ||
+        ((template->target != PIPE_TEXTURE_2D &&
+          template->target != PIPE_TEXTURE_CUBE) ||
+         (template->target == PIPE_TEXTURE_2D && template->array_size > 1) ||
          util_format_is_depth_or_stencil(template->format)))) {
       FREE(resource);
       return NULL;
@@ -283,7 +285,8 @@ grate_screen_resource_create(struct pipe_screen *pscreen,
        (template->bind & PIPE_BIND_SAMPLER_VIEW))
       resource->pitch = align(resource->pitch, 64);
 
-   if (template->target == PIPE_TEXTURE_2D &&
+   if ((template->target == PIPE_TEXTURE_2D ||
+        template->target == PIPE_TEXTURE_CUBE) &&
        (template->bind & PIPE_BIND_SAMPLER_VIEW) &&
        !(template->bind & PIPE_BIND_DEPTH_STENCIL) &&
        util_is_power_of_two_or_zero(template->width0) &&
@@ -321,10 +324,27 @@ grate_screen_resource_create(struct pipe_screen *pscreen,
                        16);
       }
       size = align(size, 1024);
+
+      if (template->target == PIPE_TEXTURE_CUBE) {
+         /* Each face has its whole chain, and the faces follow each other
+          * one 1K-aligned chain apart (measured on the tablet; with the
+          * levels of all faces together the unit reads the wrong face or
+          * level). */
+         for (unsigned level = 0; level <= template->last_level; level++)
+            resource->level_layer_stride[level] = size;
+         size *= 6;
+      }
    } else {
       /* the faces of a cube map (layers of an array, slices of a 3D
        * texture) follow each other, one pitch * height apart: the stride
        * transfers and copies use */
+      if (template->target == PIPE_TEXTURE_CUBE) {
+         /* the texture unit puts the faces of a cube map 1K apart, as
+          * with a mip chain (measured on the tablet: L8, RGBA8, POT and
+          * NPOT from 9x9 to 31x31) */
+         size = align(size, 1024);
+         resource->level_layer_stride[0] = size;
+      }
       size *= util_num_layers(template, 0);
    }
 
@@ -441,11 +461,11 @@ grate_resource_copy_region(struct pipe_context *pcontext,
 
    util_copy_box((uint8_t *)dst_map + dst->level_offset[dst_level],
                  pdst->format, dst->level_pitch[dst_level],
-                 dst->level_pitch[dst_level] * dst->level_height[dst_level],
+                 grate_layer_stride(dst, dst_level),
                  dstx, dsty, dstz, box->width, box->height, box->depth,
                  (uint8_t *)src_map + src->level_offset[src_level],
                  src->level_pitch[src_level],
-                 src->level_pitch[src_level] * src->level_height[src_level],
+                 grate_layer_stride(src, src_level),
                  box->x, box->y, box->z);
 
    grate_bo_unmap(src->bo);
@@ -958,8 +978,9 @@ grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
  * above. Mesa's fallback (util_gen_mipmap) blits every level to the next
  * one, and the 2D engine copy does not scale, so a level got the top-left
  * quarter of the level above instead of its downscaled image. Formats the
- * format helpers cannot average (compressed, integer, depth/stencil), tiled
- * and layered textures return false and keep that fallback.
+ * format helpers cannot average (compressed, integer, depth/stencil) and
+ * tiled textures return false and keep that fallback. A cube map does each
+ * face.
  */
 static bool
 grate_generate_mipmap(struct pipe_context *pcontext, struct pipe_resource *pt,
@@ -973,8 +994,9 @@ grate_generate_mipmap(struct pipe_context *pcontext, struct pipe_resource *pt,
    const unsigned cpp = util_format_get_blocksize(format);
    void *map;
 
-   if (resource->tiled || first_layer || last_layer ||
-       pt->target != PIPE_TEXTURE_2D || last_level > pt->last_level ||
+   if (resource->tiled ||
+       (pt->target != PIPE_TEXTURE_2D && pt->target != PIPE_TEXTURE_CUBE) ||
+       last_layer >= util_num_layers(pt, 0) || last_level > pt->last_level ||
        desc->block.width != 1 || desc->block.height != 1 ||
        util_format_is_depth_or_stencil(format) ||
        util_format_is_pure_integer(format) ||
@@ -992,13 +1014,17 @@ grate_generate_mipmap(struct pipe_context *pcontext, struct pipe_resource *pt,
       return false;
    }
 
+   for (unsigned layer = first_layer; layer <= last_layer; layer++)
    for (unsigned level = base_level + 1; level <= last_level; level++) {
       const unsigned sw = u_minify(pt->width0, level - 1);
       const unsigned sh = u_minify(pt->height0, level - 1);
       const unsigned dw = u_minify(pt->width0, level);
       const unsigned dh = u_minify(pt->height0, level);
-      const uint8_t *src = (const uint8_t *)map + resource->level_offset[level - 1];
-      uint8_t *dst = (uint8_t *)map + resource->level_offset[level];
+      const uint8_t *src = (const uint8_t *)map +
+                           resource->level_offset[level - 1] +
+                           layer * grate_layer_stride(resource, level - 1);
+      uint8_t *dst = (uint8_t *)map + resource->level_offset[level] +
+                     layer * grate_layer_stride(resource, level);
       const unsigned spitch = resource->level_pitch[level - 1];
       const unsigned dpitch = resource->level_pitch[level];
       float *top = rows, *bottom = rows + sw * 4, *out = rows + sw * 8;
