@@ -497,6 +497,9 @@ static const nir_shader_compiler_options grate_vertex_compiler_options = {
    .max_unroll_iterations = 32,
    .lower_fdiv = true,
    .no_integers = true,
+   /* no shifts: without it nir_opt_algebraic turns a multiplication by a
+    * power of two into ishl, which stays an integer SHL */
+   .lower_bitops = true,
    /* the vertex compiler has no SSG (the fragment compiler rewrites it) */
    .lower_fsign = true,
 };
@@ -508,6 +511,7 @@ static const nir_shader_compiler_options grate_fragment_compiler_options = {
    .max_unroll_iterations = 32,
    .lower_fdiv = true,
    .no_integers = true,
+   .lower_bitops = true,
    .lower_sincos = true,
 };
 
