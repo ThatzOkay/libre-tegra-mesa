@@ -498,7 +498,7 @@ fp_constant(struct grate_fp_shader *fp, int word, float immediate)
       fp->info.constants[i].immediate = immediate;
       fp->info.num_constants = i + 1;
    }
-   struct fp_alu_src_operand value = {.index = 32 + i};
+   struct fp_alu_src_operand value = {.index = grate_fp_constant_index(i)};
    return value;
 }
 

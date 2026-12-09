@@ -28,6 +28,30 @@ struct tgsi_full_instruction;
 /* Constants a program may use before it is split into epochs of at most
  * GRATE_FP_MAX_CONSTANTS each. */
 #define GRATE_FP_MAX_LOGICAL_CONSTANTS 192
+/* The source index of logical constant n: the bank registers R32-R63 for the
+ * first 32. The others only exist until split_into_epochs() gives them a
+ * bank slot, and are numbered past every register the ALU reads, because
+ * 32 + n would be the comparison results (R64-R71) and gl_FragCoord (R72,
+ * R73) from n = 32 on. */
+#define GRATE_FP_HIGH_CONSTANTS 256
+
+static inline unsigned
+grate_fp_constant_index(unsigned n)
+{
+   return n < 32 ? 32 + n : GRATE_FP_HIGH_CONSTANTS + n - 32;
+}
+
+/* The logical constant a source index reads, or -1 for a register. */
+static inline int
+grate_fp_constant_id(unsigned index)
+{
+   if (index >= 32 && index < 64)
+      return index - 32;
+   if (index >= GRATE_FP_HIGH_CONSTANTS &&
+       index < GRATE_FP_HIGH_CONSTANTS + GRATE_FP_MAX_LOGICAL_CONSTANTS - 32)
+      return index - GRATE_FP_HIGH_CONSTANTS + 32;
+   return -1;
+}
 
 /* Constants the driver supplies, not the application: a constant whose word is
  * GRATE_FP_DRIVER_WORD_BASE + n takes the value of driver constant n when the

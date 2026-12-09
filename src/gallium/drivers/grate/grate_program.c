@@ -1444,10 +1444,10 @@ epoch_note_constants(const struct fp_alu_instr_packet *packet, uint32_t *bits,
          /* with derivatives the logical constants 0, 8, 16, ... are
           * reserved: reads of r32, r40, r48 and r56 are the quad exchange,
           * not constants */
-         if (derivatives && index >= 32 && (index - 32) % 8 == 0)
+         int id = grate_fp_constant_id(index);
+         if (id < 0 || (derivatives && id % 8 == 0))
             continue;
-         if (index >= 32 && index - 32 < GRATE_FP_MAX_LOGICAL_CONSTANTS)
-            bits[(index - 32) / 32] |= 1u << ((index - 32) % 32);
+         bits[id / 32] |= 1u << (id % 32);
       }
    }
 }
@@ -1706,9 +1706,9 @@ split_into_epochs(struct grate_fp_shader *fp, enum drm_tegra_soc_id soc_id,
          for (unsigned slot = 0; slot < 4; slot++) {
             for (unsigned i = 0; i < 4; i++) {
                struct fp_alu_src_operand *src = &packet->slots[slot].src[i];
-               unsigned id = src->index - 32;
+               int id = grate_fp_constant_id(src->index);
 
-               if (src->index < 32 || id >= GRATE_FP_MAX_LOGICAL_CONSTANTS)
+               if (id < 0)
                   continue;
                /* a read of the quad exchange, not a constant */
                if (fp->uses_derivatives && id % 8 == 0)
