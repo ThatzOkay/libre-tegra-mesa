@@ -2887,6 +2887,12 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
                    ? c < 2
                    : (write_mask & (1 << c)))
                clobber[n] |= 1 << swizzle[c];
+         /* An interpolation overwrites more than the row of its channel:
+          * a value in R0 did not survive an instruction interpolating only
+          * .y (measured on the tablet with a cube map lookup, wrong in
+          * scattered pixels). Treat every row as overwritten. */
+         if (!is_fetch(inst->Instruction.Opcode))
+            clobber[n] |= 0xf;
       }
       if (is_fetch(inst->Instruction.Opcode)) {
          clobber_after[n] |= 0xc;
