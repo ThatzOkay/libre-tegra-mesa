@@ -321,6 +321,11 @@ grate_screen_resource_create(struct pipe_screen *pscreen,
                        16);
       }
       size = align(size, 1024);
+   } else {
+      /* the faces of a cube map (layers of an array, slices of a 3D
+       * texture) follow each other, one pitch * height apart: the stride
+       * transfers and copies use */
+      size *= util_num_layers(template, 0);
    }
 
    if (util_format_has_stencil(util_format_description(template->format)) &&
