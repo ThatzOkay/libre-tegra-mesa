@@ -953,6 +953,76 @@ grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
       grate_loge("resource wait failed: %d\n", err);
 }
 
+/*
+ * glGenerateMipmap on the CPU: each level is the 2x2 average of the level
+ * above. Mesa's fallback (util_gen_mipmap) blits every level to the next
+ * one, and the 2D engine copy does not scale, so a level got the top-left
+ * quarter of the level above instead of its downscaled image. Formats the
+ * format helpers cannot average (compressed, integer, depth/stencil), tiled
+ * and layered textures return false and keep that fallback.
+ */
+static bool
+grate_generate_mipmap(struct pipe_context *pcontext, struct pipe_resource *pt,
+                      enum pipe_format format, unsigned base_level,
+                      unsigned last_level, unsigned first_layer,
+                      unsigned last_layer)
+{
+   struct grate_resource *resource = grate_resource(pt);
+   const struct util_format_description *desc =
+      util_format_description(format);
+   const unsigned cpp = util_format_get_blocksize(format);
+   void *map;
+
+   if (resource->tiled || first_layer || last_layer ||
+       pt->target != PIPE_TEXTURE_2D || last_level > pt->last_level ||
+       desc->block.width != 1 || desc->block.height != 1 ||
+       util_format_is_depth_or_stencil(format) ||
+       util_format_is_pure_integer(format) ||
+       cpp != util_format_get_blocksize(pt->format))
+      return false;
+
+   unsigned src_width = u_minify(pt->width0, base_level);
+   float *rows = MALLOC(src_width * 4 * sizeof(float) * 3);
+   if (!rows)
+      return false;
+
+   /* the mapping waits for the GPU */
+   if (grate_bo_map(resource->bo, &map)) {
+      FREE(rows);
+      return false;
+   }
+
+   for (unsigned level = base_level + 1; level <= last_level; level++) {
+      const unsigned sw = u_minify(pt->width0, level - 1);
+      const unsigned sh = u_minify(pt->height0, level - 1);
+      const unsigned dw = u_minify(pt->width0, level);
+      const unsigned dh = u_minify(pt->height0, level);
+      const uint8_t *src = (const uint8_t *)map + resource->level_offset[level - 1];
+      uint8_t *dst = (uint8_t *)map + resource->level_offset[level];
+      const unsigned spitch = resource->level_pitch[level - 1];
+      const unsigned dpitch = resource->level_pitch[level];
+      float *top = rows, *bottom = rows + sw * 4, *out = rows + sw * 8;
+
+      for (unsigned y = 0; y < dh; y++) {
+         const unsigned y0 = MIN2(2 * y, sh - 1), y1 = MIN2(2 * y + 1, sh - 1);
+         util_format_unpack_rgba(format, top, src + y0 * spitch, sw);
+         util_format_unpack_rgba(format, bottom, src + y1 * spitch, sw);
+         for (unsigned x = 0; x < dw; x++) {
+            const unsigned x0 = MIN2(2 * x, sw - 1), x1 = MIN2(2 * x + 1, sw - 1);
+            for (unsigned c = 0; c < 4; c++)
+               out[x * 4 + c] = (top[x0 * 4 + c] + top[x1 * 4 + c] +
+                                 bottom[x0 * 4 + c] + bottom[x1 * 4 + c]) *
+                                0.25f;
+         }
+         util_format_pack_rgba(format, dst + y * dpitch, out, dw);
+      }
+   }
+
+   grate_bo_unmap(resource->bo);
+   FREE(rows);
+   return true;
+}
+
 void
 grate_context_resource_init(struct pipe_context *pcontext)
 {
@@ -969,6 +1039,7 @@ grate_context_resource_init(struct pipe_context *pcontext)
 
    pcontext->resource_copy_region = grate_resource_copy_region;
    pcontext->blit = grate_blit;
+   pcontext->generate_mipmap = grate_generate_mipmap;
    pcontext->clear = grate_clear;
    pcontext->clear_buffer = u_default_clear_buffer;
    pcontext->flush_resource = grate_flush_resource;

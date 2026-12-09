@@ -243,6 +243,9 @@ grate_screen_init_caps(struct grate_screen *screen)
    caps->uma = true;
    caps->can_bind_const_buffer_as_vertex = false; // TODO: probably
    caps->allow_mapped_buffers_during_execution = false; // TODO: probably
+   /* on the CPU: the 2D engine copy of Mesa's blit fallback does not scale
+    * (see grate_generate_mipmap()) */
+   caps->generate_mipmap = true;
    
    // well, not quite. but perhaps close enough?
    caps->fragment_shader_texture_lod = true;
