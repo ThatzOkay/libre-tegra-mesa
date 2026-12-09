@@ -616,6 +616,84 @@ grate_blit_convert_cpu(const struct pipe_blit_info *info,
       grate_bo_unmap(dst->bo);
 }
 
+/* A flipped copy on the CPU, for what the 2D engine cannot flip (other
+ * sizes and formats, a format conversion): glCopyTexImage2D from a window
+ * system framebuffer, which is upside down, is such a blit. No scaling,
+ * colour formats only, linear surfaces. Returns false when the blit does
+ * not qualify. */
+static bool
+grate_blit_flip_cpu(const struct pipe_blit_info *info,
+                    struct grate_resource *src, struct grate_resource *dst)
+{
+   const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+   const struct util_format_description *sd =
+      util_format_description(info->src.format);
+   const struct util_format_description *dd =
+      util_format_description(info->dst.format);
+
+   if (src->tiled || dst->tiled || info->scissor_enable ||
+       info->mask != util_format_get_mask(info->dst.format) ||
+       !sd || !dd || util_format_is_depth_or_stencil(info->src.format) ||
+       util_format_is_depth_or_stencil(info->dst.format) ||
+       sb->depth != 1 || db->depth != 1)
+      return false;
+
+   int w = abs(sb->width), h = abs(sb->height);
+   if (w != abs(db->width) || h != abs(db->height) || !w || !h)
+      return false;
+
+   /* the rectangle of each side, flipped boxes start at their far edge */
+   int sx = sb->width < 0 ? sb->x + sb->width : sb->x;
+   int sy = sb->height < 0 ? sb->y + sb->height : sb->y;
+   int dx = db->width < 0 ? db->x + db->width : db->x;
+   int dy = db->height < 0 ? db->y + db->height : db->y;
+   unsigned sw = u_minify(info->src.resource->width0, info->src.level);
+   unsigned sh = u_minify(info->src.resource->height0, info->src.level);
+   unsigned dw = u_minify(info->dst.resource->width0, info->dst.level);
+   unsigned dh = u_minify(info->dst.resource->height0, info->dst.level);
+   if (sx < 0 || sy < 0 || dx < 0 || dy < 0 || sx + w > (int)sw ||
+       sy + h > (int)sh || dx + w > (int)dw || dy + h > (int)dh)
+      return false;
+   bool flip_x = (sb->width < 0) != (db->width < 0);
+   bool flip_y = (sb->height < 0) != (db->height < 0);
+
+   void *src_map, *dst_map;
+   /* the mapping waits for the GPU */
+   if (grate_bo_map(src->bo, &src_map))
+      return false;
+   if (grate_bo_map(dst->bo, &dst_map)) {
+      grate_bo_unmap(src->bo);
+      return false;
+   }
+
+   const unsigned spitch = src->level_pitch[info->src.level];
+   const unsigned dpitch = dst->level_pitch[info->dst.level];
+   const uint8_t *sbase = (const uint8_t *)src_map +
+                          src->level_offset[info->src.level] +
+                          sb->z * grate_layer_stride(src, info->src.level);
+   uint8_t *dbase = (uint8_t *)dst_map + dst->level_offset[info->dst.level] +
+                    db->z * grate_layer_stride(dst, info->dst.level);
+
+   for (int y = 0; y < h; y++) {
+      const unsigned srow = sy + (flip_y ? h - 1 - y : y);
+      if (!flip_x) {
+         util_format_translate(info->dst.format, dbase, dpitch, dx, dy + y,
+                               info->src.format, sbase, spitch, sx, srow, w,
+                               1);
+         continue;
+      }
+      for (int x = 0; x < w; x++)
+         util_format_translate(info->dst.format, dbase, dpitch, dx + x,
+                               dy + y, info->src.format, sbase, spitch,
+                               sx + w - 1 - x, srow, 1, 1);
+   }
+
+   grate_bo_unmap(src->bo);
+   if (dst->bo != src->bo)
+      grate_bo_unmap(dst->bo);
+   return true;
+}
+
 static void
 grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
 {
@@ -666,8 +744,9 @@ grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
 
    if (info->src.box.width < 0 || info->src.box.height < 0 ||
        info->dst.box.width < 0 || info->dst.box.height < 0) {
-      if (!grate_blit_flip_2d(context, info, src, dst))
-         grate_unimplemented(); /* TODO: flip on the 3D engine or the CPU */
+      if (!grate_blit_flip_2d(context, info, src, dst) &&
+          !grate_blit_flip_cpu(info, src, dst))
+         grate_unimplemented(); /* TODO: flip on the 3D engine */
       return;
    }
 
