@@ -245,6 +245,9 @@ grate_screen_init_caps(struct grate_screen *screen)
    caps->mixed_framebuffer_sizes = true;
    caps->buffer_map_persistent_coherent = false; // dunno
    caps->uma = true;
+   /* glClear with a scissor goes to grate_clear (gr2d fill) instead of a gr3d
+    * quad; the copy of this line in the NV30 block above is commented out. */
+   caps->clear_scissored = true;
    caps->can_bind_const_buffer_as_vertex = false; // TODO: probably
    caps->allow_mapped_buffers_during_execution = false; // TODO: probably
    
