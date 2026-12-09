@@ -508,7 +508,9 @@ static const nir_shader_compiler_options grate_vertex_compiler_options = {
  * PRESIN/PRECOS steps) is not known; until it is, NIR's polynomial from
  * FRC and multiply-adds stands in. */
 static const nir_shader_compiler_options grate_fragment_compiler_options = {
-   .max_unroll_iterations = 32,
+   /* the fragment unit has no loops: a loop that is not unrolled is
+    * refused, and a long unrolled one can still fit five epochs */
+   .max_unroll_iterations = 128,
    .lower_fdiv = true,
    .no_integers = true,
    .lower_bitops = true,
