@@ -189,7 +189,9 @@ grate_fp_max_qid(unsigned rows)
    return max_qid_for_rows[rows];
 }
 
-#define GRATE_FP_MAX_IMMEDIATES 32
+/* vec4 immediates of the TGSI program; their values are scalar constants,
+ * so a program that has more than fits the constants anyway */
+#define GRATE_FP_MAX_IMMEDIATES 64
 #define GRATE_FP_MAX_TEMPS      64
 /* Temporaries that live within one TGSI instruction (staging of varyings and
  * scratch sums) come after the declared ones. */

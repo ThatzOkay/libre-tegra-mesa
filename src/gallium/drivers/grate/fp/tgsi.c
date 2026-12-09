@@ -1902,7 +1902,14 @@ find_immediate(struct grate_fp_shader *fp, float value, unsigned *comp)
       }
    }
 
-   assert(fp->num_immediates < GRATE_FP_MAX_IMMEDIATES);
+   if (fp->num_immediates == GRATE_FP_MAX_IMMEDIATES) {
+      if (!fp->allocation_failed)
+         fprintf(stderr, "GRATE FRAG: more than %u immediates\n",
+                 GRATE_FP_MAX_IMMEDIATES);
+      fp->allocation_failed = true;
+      *comp = 0;
+      return 0;
+   }
    unsigned index = fp->num_immediates++;
    for (unsigned c = 0; c < 4; c++)
       fp->immediates[index][c] = c == 0 ? value : 0.0f;
@@ -2633,7 +2640,15 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
          unsigned n =
             imm->Immediate.NrTokens - 1; /* number of 32-bit values: 1 to 4 */
 
-         assert(fp->num_immediates < GRATE_FP_MAX_IMMEDIATES);
+         /* the assert was all there was: a release build wrote past the
+          * array (an unrolled loop of 51 immediates crashed) */
+         if (fp->num_immediates == GRATE_FP_MAX_IMMEDIATES) {
+            if (!fp->allocation_failed)
+               fprintf(stderr, "GRATE FRAG: more than %u immediates\n",
+                       GRATE_FP_MAX_IMMEDIATES);
+            fp->allocation_failed = true;
+            break;
+         }
          for (unsigned i = 0; i < 4; ++i)
             fp->immediates[fp->num_immediates][i] =
                i < n ? imm->u[i].Float : 0.0f;
@@ -2792,6 +2807,35 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       fp->uses_derivatives |=
          derivative->Instruction.Opcode == TGSI_OPCODE_DDX ||
          derivative->Instruction.Opcode == TGSI_OPCODE_DDY;
+   }
+
+   /* refused already (too many immediates): the instructions may name
+    * immediates that were not stored */
+   if (fp->allocation_failed) {
+      util_dynarray_fini(&instructions);
+      return;
+   }
+
+   /* The fragment unit has no branches. An if or a loop that NIR left
+    * (a loop it could not unroll, or the ifs of the breaks of one it did)
+    * is refused here, before the allocator, which does not know them. */
+   util_dynarray_foreach (&instructions, struct tgsi_full_instruction,
+                          branch) {
+      unsigned opcode = branch->Instruction.Opcode;
+      if (!tgsi_get_opcode_info(opcode)->is_branch &&
+          opcode != TGSI_OPCODE_BGNLOOP && opcode != TGSI_OPCODE_ENDLOOP &&
+          opcode != TGSI_OPCODE_ELSE && opcode != TGSI_OPCODE_ENDIF)
+         continue;
+      fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: 0x%02x %s\n", opcode,
+              tgsi_get_opcode_name(opcode));
+      if (opcode == TGSI_OPCODE_BGNLOOP)
+         /* see emit_tgsi_instr() */
+         fprintf(stderr, "GRATE FRAG: a loop whose bound is not a constant "
+                         "cannot run on the fragment unit; NVIDIA's compiler "
+                         "refuses it too (C5013), the shader is refused\n");
+      fp->allocation_failed = true;
+      util_dynarray_fini(&instructions);
+      return;
    }
 
    if (emit_direct_varying_product(
