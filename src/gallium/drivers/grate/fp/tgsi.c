@@ -266,37 +266,49 @@ allocate_scalar(struct grate_fp_shader *fp, unsigned kind)
    int loc;
 
    if (kind == 2) {
-      /* one comparison result per bank register */
-      for (unsigned n = 0; n < ARRAY_SIZE(banks); n++) {
-         if (!fp->occupied[banks[n]]) {
-            fp->occupied[banks[n]] = fp->claimed[banks[n]] = 1;
-            return banks[n] | TEMP_FX10;
+      /* One comparison result per bank register. Prefer one whose value
+       * died before this instruction, as for the rows: chains of
+       * comparisons (bvec equality, nested conditions) need them to fit.
+       * Only the bank holds a boolean: elsewhere a comparison is a
+       * conditional write of the difference, so there is no fallback. */
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (unsigned n = 0; n < ARRAY_SIZE(banks); n++) {
+            unsigned reg = banks[n];
+            bool free_slot = pass == 0
+                                ? (fp->reusable[reg] & 1) && !fp->claimed[reg]
+                                : !fp->occupied[reg];
+            if (free_slot) {
+               fp->occupied[reg] = fp->claimed[reg] = 1;
+               return reg | TEMP_FX10;
+            }
          }
       }
-   } else {
-      bool fx10 = kind == 1;
+      goto exhausted;
+   }
 
-      if (fp->late_rows && !fp->avoid_rows) {
-         loc = fp->spilling
-                  ? allocate_in_pool(fp, spill_rows, ARRAY_SIZE(spill_rows),
-                                     fx10)
-                  : allocate_in_pool(fp, rows, ARRAY_SIZE(rows), fx10);
-         if (loc >= 0)
-            return loc;
-      }
-      const unsigned *pool = fp->spilling ? spill_regs : overflow;
-      unsigned num_regs =
-         fp->spilling ? ARRAY_SIZE(spill_regs) : ARRAY_SIZE(overflow);
+   bool fx10 = kind == 1;
+
+   if (fp->late_rows && !fp->avoid_rows) {
+      loc = fp->spilling
+               ? allocate_in_pool(fp, spill_rows, ARRAY_SIZE(spill_rows),
+                                  fx10)
+               : allocate_in_pool(fp, rows, ARRAY_SIZE(rows), fx10);
+      if (loc >= 0)
+         return loc;
+   }
+   const unsigned *pool = fp->spilling ? spill_regs : overflow;
+   unsigned num_regs =
+      fp->spilling ? ARRAY_SIZE(spill_regs) : ARRAY_SIZE(overflow);
+   loc = allocate_in_pool(fp, pool, num_regs, fx10);
+   if (loc >= 0)
+      return loc;
+   while (fp->spilling && spill_victim(fp)) {
       loc = allocate_in_pool(fp, pool, num_regs, fx10);
       if (loc >= 0)
          return loc;
-      while (fp->spilling && spill_victim(fp)) {
-         loc = allocate_in_pool(fp, pool, num_regs, fx10);
-         if (loc >= 0)
-            return loc;
-      }
    }
 
+exhausted:
    if (!fp->allocation_failed && fp->spilling)
       fprintf(stderr, "GRATE FRAG: scalar register bank exhausted\n");
    fp->allocation_failed = true;
@@ -3056,7 +3068,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
             for (unsigned src = 0; src < inst->Instruction.NumSrcRegs; src++)
                simple &= inst->Src[src].Register.File != TGSI_FILE_INPUT;
             if (simple) {
-               for (unsigned reg = 0; reg < 16; reg++) {
+               for (unsigned reg = 0; reg < 72; reg = reg == 15 ? 64 : reg + 1) {
                   unsigned needed = 0;
                   for (unsigned t = 0; t < fp->num_temporaries; t++)
                      for (unsigned k = 0; k < 4; k++) {
@@ -3089,7 +3101,11 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
                         operand->SwizzleZ, operand->SwizzleW};
                      /* a fetch has read its coordinate before any result
                       * lane is written */
-                     for (unsigned lane = c + 1;
+                     /* a comparison result (R64-R71) that the instruction
+                      * reads is not reused by it in any lane: a comparison
+                      * that reads and writes the same one in one packet was
+                      * wrong on the tablet */
+                     for (unsigned lane = reg >= 64 ? 0 : c + 1;
                           lane < 4 &&
                           !is_fetch(inst->Instruction.Opcode);
                           lane++) {
