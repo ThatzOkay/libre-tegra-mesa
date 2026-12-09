@@ -28,6 +28,14 @@
  */
 uint32_t grate_fp_blend_key(const struct pipe_rt_blend_state *rt);
 
+/**
+ * The key for a target written with red and blue swapped (the program
+ * stores them swapped, and the destination reads back swapped): the red
+ * and blue bits of the colormask trade places. The blend constant is
+ * loaded swapped by the caller.
+ */
+uint32_t grate_fp_blend_key_swap_rb(uint32_t key);
+
 /** True if the epilogue of key reads the blend constant. */
 bool grate_fp_blend_uses_constant(uint32_t key);
 

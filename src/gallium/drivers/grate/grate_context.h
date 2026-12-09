@@ -28,6 +28,8 @@ struct grate_framebuffer_state {
    /* The bound depth buffer has a stencil plane, bound as surface
     * STENCIL_SLOT. */
    bool has_stencil;
+   /* colour target 0 is written with red and blue swapped */
+   bool swap_rb;
 };
 
 struct grate_channel {

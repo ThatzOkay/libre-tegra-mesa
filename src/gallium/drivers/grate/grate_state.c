@@ -42,6 +42,32 @@ grate_set_constant_buffer(struct pipe_context *pcontext, enum mesa_shader_stage 
    util_copy_constant_buffer(&context->constant_buffer[shader], buffer);
 }
 
+/*
+ * The render target formats name their channels in the opposite order to
+ * the texture formats: B8G8R8A8 memory is the R8G8B8A8 render target and
+ * the B8G8R8A8 texture. The 16-bit formats have no such twin. Their render
+ * target codes B5G6R5, B5G5R5A1 and B4G4R4A4 write the right layout but
+ * with red and blue swapped (measured, tools/deqp/fbo16.c: A4B4G4R4, the
+ * texture code of B4G4R4A4 memory, scrambled the channels), so the program
+ * stores them swapped (grate_fp_output.swap_rb).
+ */
+static unsigned
+grate_rt_format(unsigned texture_format, bool *swap_rb)
+{
+   *swap_rb = true;
+   switch (texture_format) {
+   case TGR3D_SURF_FORMAT_B5G6R5:
+      return TGR3D_SURF_FORMAT_B5G6R5;
+   case TGR3D_SURF_FORMAT_B5G5R5A1:
+      return TGR3D_SURF_FORMAT_B5G5R5A1;
+   case TGR3D_SURF_FORMAT_A4B4G4R4:
+      return TGR3D_SURF_FORMAT_B4G4R4A4;
+   default:
+      *swap_rb = false;
+      return texture_format;
+   }
+}
+
 static void
 grate_add_render_target(struct grate_context *context,
                         const struct pipe_surface *ref, unsigned int slot,
@@ -65,7 +91,11 @@ grate_add_render_target(struct grate_context *context,
       rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(TGR3D_SURF_FORMAT_S8);
       rt_params |= TGR3D_GLOBAL_SURFDESC_ARRAY_STRIDE(res->stencil_pitch);
    } else {
-      rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(res->format);
+      bool swap_rb;
+      rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(
+         grate_rt_format(res->format, &swap_rb));
+      if (slot == 1)
+         context->framebuffer.swap_rb = swap_rb;
       rt_params |=
          TGR3D_GLOBAL_SURFDESC_ARRAY_STRIDE(res->level_pitch[ref->level]);
    }
@@ -89,6 +119,7 @@ grate_set_framebuffer_state(struct pipe_context *pcontext,
    context->framebuffer.rt_mask = 0;
    context->framebuffer.num_rts = 0;
    context->framebuffer.has_stencil = false;
+   context->framebuffer.swap_rb = false;
 
    util_copy_framebuffer_state(cso, framebuffer);
 
@@ -1140,20 +1171,26 @@ emit_program(struct grate_context *context, uint32_t **ptrp)
    struct grate_fp_epochs *epochs = context->fshader->info.epochs;
 
    bool blend_constant = false;
+   const bool swap_rb = context->fshader->output.swap_rb;
    if (context->blend_key && context->framebuffer.base.nr_cbufs == 1) {
+      const uint32_t key =
+         swap_rb ? grate_fp_blend_key_swap_rb(context->blend_key)
+                 : context->blend_key;
       const struct grate_blend_variant *blended =
-         grate_fragment_blend_variant(context->fshader, context->blend_key);
+         grate_fragment_blend_variant(context->fshader, key);
       if (blended) {
          fragment = &blended->blob;
          if (blended->epochs)
             epochs = blended->epochs;
-         blend_constant = grate_fp_blend_uses_constant(context->blend_key);
+         blend_constant = grate_fp_blend_uses_constant(key);
       }
    }
    emit_shader(stream, ptrp, fragment);
    if (blend_constant) {
-      /* storage order B, G, R, A, see fp/blend.c */
-      static const unsigned channel[4] = {2, 1, 0, 3};
+      /* storage order B, G, R, A, see fp/blend.c (R, G, B, A when the
+       * target swaps them) */
+      static const unsigned bgra[4] = {2, 1, 0, 3}, rgba[4] = {0, 1, 2, 3};
+      const unsigned *channel = swap_rb ? rgba : bgra;
       const float *c = context->blend_color.color;
       GRATE_PUSHBUF_WORD(
          *ptrp, host1x_opcode_incr(0x820 + GRATE_FP_BLEND_INV_CONST_SLOT, 4));

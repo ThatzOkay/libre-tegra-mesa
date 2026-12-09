@@ -2266,7 +2266,8 @@ grate_create_fs_state(struct pipe_context *pcontext,
 
 /**
  * The program that stores what a dual-source pass blends (see
- * fp/blend.h), compiled on first use. NULL if it cannot be compiled.
+ * fp/blend.h), or its colour with red and blue swapped (see
+ * grate_fp_output), compiled on first use. NULL if it cannot be compiled.
  */
 struct grate_fragment_shader_state *
 grate_fragment_dual_variant(struct grate_context *context,
@@ -2290,8 +2291,9 @@ grate_fragment_dual_variant(struct grate_context *context,
    variant->samplers_used = shader->samplers_used;
    variant->output = *output;
    if (!grate_compile_fs(context, variant, output)) {
-      grate_loge("cannot compile the dual-source variant of the "
-                 "fragment program\n");
+      grate_loge("cannot compile the %s variant of the fragment program\n",
+                 output->mode != GRATE_FP_OUTPUT_SRC0 ? "dual-source"
+                                                      : "red/blue swapped");
       FREE(variant);
       return NULL;
    }

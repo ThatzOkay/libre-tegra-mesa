@@ -275,6 +275,9 @@ struct grate_fp_output {
    /* GRATE_FP_OUTPUT_SRC0_TIMES_FACTOR: the factor of the colour channels
     * and of the alpha channel */
    enum grate_fp_dual_factor factor[2];
+   /* store blue in red and red in blue: a 16-bit render target is written
+    * with red and blue swapped (see grate_rt_swaps_red_blue()) */
+   bool swap_rb;
 };
 
 void

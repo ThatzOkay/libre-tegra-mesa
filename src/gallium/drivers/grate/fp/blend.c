@@ -309,6 +309,18 @@ grate_fp_blend_key(const struct pipe_rt_blend_state *rt)
    return grate_fp_blend_alu(key, 0, words) ? key : 0;
 }
 
+uint32_t
+grate_fp_blend_key_swap_rb(uint32_t key)
+{
+   uint32_t red = PIPE_MASK_R << KEY_COLORMASK_SHIFT;
+   uint32_t blue = PIPE_MASK_B << KEY_COLORMASK_SHIFT;
+
+   if (!(key & KEY_VALID))
+      return key;
+   return (key & ~(red | blue)) | ((key & red) ? blue : 0) |
+          ((key & blue) ? red : 0);
+}
+
 /* Move the operands that name R0-R3 to the registers of row `row`. */
 static void
 blend_to_row(struct fp_alu_instr *instr, unsigned row)

@@ -2891,13 +2891,19 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       store.Instruction.NumSrcRegs = 1;
       store.Dst[0].Register.File = TGSI_FILE_OUTPUT;
       store.Dst[0].Register.Index = 0;
-      store.Dst[0].Register.WriteMask = output->mode == GRATE_FP_OUTPUT_SRC1
-                                           ? output_masks[1]
-                                           : output_masks[0];
+      unsigned mask = output->mode == GRATE_FP_OUTPUT_SRC1 ? output_masks[1]
+                                                           : output_masks[0];
+      if (output->swap_rb)
+         mask = (mask & 0xa) | (mask & 1) << 2 | (mask & 4) >> 2;
+      store.Dst[0].Register.WriteMask = mask;
       store.Src[0].Register.File = TGSI_FILE_TEMPORARY;
       store.Src[0].Register.Index = stored_temp;
-      set_src_swizzle(&store.Src[0].Register, TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
-                      TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
+      if (output->swap_rb)
+         set_src_swizzle(&store.Src[0].Register, TGSI_SWIZZLE_Z,
+                         TGSI_SWIZZLE_Y, TGSI_SWIZZLE_X, TGSI_SWIZZLE_W);
+      else
+         set_src_swizzle(&store.Src[0].Register, TGSI_SWIZZLE_X,
+                         TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
       util_dynarray_append_typed(&instructions, struct tgsi_full_instruction,
                                  store);
    }
