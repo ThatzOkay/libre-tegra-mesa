@@ -2791,8 +2791,6 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    }
 
    lower_ssg(fp, &instructions);
-   lower_sne(fp, &instructions);
-   lower_select_comparisons(&instructions);
 
    /* Fragment output values stay virtual until all shader operations have
     * consumed the sampled pixel. Early masked DW stores alias R2/R3 and
@@ -2815,6 +2813,11 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
          dst->Index = output_temps[index];
       }
    }
+   /* after the outputs became temporaries: lower_sne() reads back the
+    * result of the SEQ it emits, so it needs a temporary destination (an
+    * SNE writing gl_FragColor read an unrelated temporary instead) */
+   lower_sne(fp, &instructions);
+   lower_select_comparisons(&instructions);
    /* One colour is stored: output 0, or what a dual-source pass makes of
     * the two outputs. */
    int stored_temp = output_temps[0];
