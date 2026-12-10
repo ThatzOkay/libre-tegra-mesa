@@ -1334,6 +1334,16 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
       if (!view || !sampler || !(ctx->fshader->samplers_used & BITFIELD_BIT(i)))
          continue;
       struct grate_resource *res = grate_resource(view->texture);
+      /* The emulated Z24 formats are Z16NL (+ S8) underneath, which a
+       * texture fetch does not decode: such a texture can be a framebuffer
+       * attachment, but sampling it reads the raw codes. */
+      if (grate_format_is_emulated_z24(res->b.format)) {
+         static bool warned;
+         if (!warned)
+            fprintf(stderr, "grate: sampling a 24-bit depth texture is not "
+                            "supported, the values are wrong\n");
+         warned = true;
+      }
       bool pot_layout = util_is_power_of_two_or_zero(res->b.width0) &&
                         util_is_power_of_two_or_zero(res->b.height0);
       if (grate_debug & GRATE_DEBUG_TRACE)

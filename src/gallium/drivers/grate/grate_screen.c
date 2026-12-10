@@ -409,12 +409,6 @@ grate_screen_is_format_supported(struct pipe_screen *pscreen,
    if (target != PIPE_BUFFER && grate_pixel_format(format) < 0)
       return false;
 
-   /* The emulated Z24 formats are Z16NL (+ S8) underneath: no sampling,
-    * because a shader would have to decode Z16NL. */
-   if (grate_format_is_emulated_z24(format) &&
-       (usage & PIPE_BIND_SAMPLER_VIEW))
-      return false;
-
    /* R8 maps to the L8 surface format for sampling only (see grate_pixel_format). */
    if (format == PIPE_FORMAT_R8_UNORM &&
        (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
