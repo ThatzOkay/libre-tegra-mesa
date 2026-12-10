@@ -50,7 +50,10 @@
  *       f             (global register 16 + a position without H)
  *       out = src * f + H (or dst, or 0)           packet, nop, packet
  *    The alpha factor is ONE then, or a separate one, the same shape with
- *    src * Fs.
+ *    src * Fs. When every position needs H, f has no slot in the first
+ *    packet: it is computed in the second one, and the last reads it from
+ *    the forwarding register of its slot (R24), as a step holds at most
+ *    three packets.
  *  - A new equation is a row in blend_funcs[] if it is a signed sum of the
  *    two products. MIN and MAX (which ignore the factors) are the ALU's
  *    MIN and MAX ops, a branch of their own in grate_fp_blend_alu().
@@ -392,15 +395,24 @@ grate_fp_blend_alu(uint32_t key, unsigned row,
     * factor. The destination term is the C: dst, 0, or H = dst * Fd from the
     * first packet, where f takes a slot too. */
    bool need_h[4] = {false};
-   unsigned f_slot = 4;
+   unsigned f_slot = 4, f_packet = 0, f_reg = 0;
    if (any_saturate) {
       for (unsigned p = 0; p < 4; p++)
          need_h[p] = (saturate[p] || general_at[p]) && fd[p].index != 31;
       for (unsigned p = 0; p < 4 && f_slot == 4; p++)
          if (!need_h[p])
             f_slot = p;
-      if (f_slot == 4)
-         return 0;
+      /* Every position needs H: f goes in the second packet, and the last
+       * one reads it as the forwarded result of that slot (R24 + slot; a
+       * step has at most three packets) */
+      if (f_slot == 4) {
+         f_slot = 0;
+         f_packet = 1;
+         f_reg = 24 + f_slot;
+      } else {
+         f_reg = 16 + f_slot;
+      }
+      num_packets = 3;
       general = false;
 
       for (unsigned p = 0; p < 4; p++) {
@@ -433,18 +445,17 @@ grate_fp_blend_alu(uint32_t key, unsigned row,
        * source) */
       struct fp_alu_src_operand inv_dst_alpha;
       blend_factor_operand(PIPE_BLENDFACTOR_INV_DST_ALPHA, 3, &inv_dst_alpha);
-      packets[0][f_slot] = (struct fp_alu_instr){
+      packets[f_packet][f_slot] = (struct fp_alu_instr){
          .op = FP_ALU_OP_MIN,
          .dst =
             {
-               .index = 16 + f_slot,
+               .index = f_packet ? 20 : f_reg,
                .write_low_sub_reg = true,
                .write_high_sub_reg = true,
             },
          .src = {src_one(), inv_dst_alpha,
                  blend_value_operand(BLEND_VALUE_SRC_ALPHA, 3), src_one()},
       };
-      num_packets = 3;
    } else if (general) {
       for (unsigned p = 0; p < 4; p++) {
          /* G = src * Fs */
@@ -489,7 +500,7 @@ grate_fp_blend_alu(uint32_t key, unsigned row,
             blend_value_operand(BLEND_VALUE_SRC_COLOR, p);
          struct fp_alu_src_operand factor =
             saturate[p] ? (struct fp_alu_src_operand){
-                             .index = 16 + f_slot,
+                             .index = f_reg,
                              .datatype = FP_DATATYPE_FP20,
                           }
                         : fs[p];
