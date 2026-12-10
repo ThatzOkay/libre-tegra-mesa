@@ -10,6 +10,7 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_framebuffer.h"
+#include "util/u_prim.h"
 
 #include "grate_compiler.h"
 #include "grate_bo.h"
@@ -1477,6 +1478,35 @@ emit_line_width(struct grate_context *context, uint32_t **ptrp)
 
    GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_LINE_WIDTH_2, 1));
    GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(width * 0.5f));
+}
+
+/* Polygon offset, as NVIDIA's driver writes it: SU_ZFACTOR is the slope
+ * factor as a float, SU_ZBIAS the constant term as a 22-bit signed integer
+ * in 1/16 of a Z16 step. One unit is one Z16 step; for Z16NL (the emulated
+ * Z24 formats), whose steps are up to 64 of those sixteenths near z = 0, it
+ * is 128 of them, the scale NVIDIA's driver uses for one of its depth
+ * formats (16 is too little there, measured). */
+void
+grate_emit_polygon_offset(struct grate_context *context,
+                          enum mesa_prim prim, uint32_t **ptrp)
+{
+   const struct pipe_rasterizer_state *r = &context->rast->base;
+   const struct pipe_framebuffer_state *fb = &context->framebuffer.base;
+   enum mesa_prim reduced = u_reduced_prim(prim);
+   bool on = reduced == MESA_PRIM_TRIANGLES ? r->offset_tri
+             : reduced == MESA_PRIM_LINES   ? r->offset_line
+                                            : r->offset_point;
+   float units = on ? r->offset_units : 0.0f;
+   float factor = on ? r->offset_scale : 0.0f;
+   float scale = fb->zsbuf.texture &&
+                       grate_format_is_emulated_z24(fb->zsbuf.format)
+                    ? 128.0f
+                    : 16.0f;
+   int bias = (int)CLAMP(units * scale, -0x200000, 0x1fffff);
+
+   GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_ZBIAS, 2));
+   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_ZBIAS_VAL(bias));
+   GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(factor));
 }
 
 /* Points take their size from the vertex export of gl_PointSize (its x),
