@@ -973,6 +973,16 @@ grate_fp_driver_constant(const struct grate_context *context, int word)
       return context->viewport_z_scale;
    case GRATE_FP_DRIVER_Z_OFFSET:
       return context->viewport_z_translate;
+   /* The facing register is 2^-31 (the smallest FP20 value) on the faces
+    * of one winding and 0 on the others. Which of them are front depends
+    * on the orientation of the render target (grate-facing-test, with
+    * glFrontFace CCW and CW, into a pbuffer and an FBO): the program
+    * takes register * scale + offset, +0.5 on front faces and -0.5 on
+    * back ones. */
+   case GRATE_FP_DRIVER_FACE_SCALE:
+      return context->y_invert ? 2147483648.0f : -2147483648.0f;
+   case GRATE_FP_DRIVER_FACE_OFFSET:
+      return context->y_invert ? -0.5f : 0.5f;
    default:
       return 0.0f;
    }

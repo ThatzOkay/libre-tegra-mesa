@@ -502,6 +502,10 @@ fp_constant(struct grate_fp_shader *fp, int word, float immediate)
    return value;
 }
 
+/* The TGSI system value index of the facing register (gl_FrontFacing), not
+ * one TGSI declares: see grate_tgsi_to_fp() */
+#define FP_FACE_SYSVAL 0x7ffe
+
 static struct fp_alu_src_operand
 fp_tgsi_src(struct grate_fp_shader *fp, const struct tgsi_src_register *src,
             unsigned component, struct fp_mfu_instr *mfu)
@@ -536,6 +540,8 @@ fp_tgsi_src(struct grate_fp_shader *fp, const struct tgsi_src_register *src,
        * R73 is y). z and w are interpolated values, not done yet. */
       if (src->Index == fp->position_sysval && comp < 2) {
          value = (struct fp_alu_src_operand){.index = 72 + comp};
+      } else if (src->Index == FP_FACE_SYSVAL) {
+         value = (struct fp_alu_src_operand){.index = 75};
       } else {
          if (!fp->allocation_failed)
             fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: gl_FragCoord.%c\n",
@@ -1850,6 +1856,16 @@ emit_direct_varying_product(struct grate_fp_shader *fp,
    return true;
 }
 
+/* How many inputs that are not varyings (gl_FragCoord, gl_FrontFacing) come
+ * before input `index`: the varyings are numbered without them. The inputs
+ * are declared in order. */
+static unsigned
+input_shift(const struct grate_fp_shader *fp, unsigned index)
+{
+   return (fp->position_input >= 0 && index > (unsigned)fp->position_input) +
+          (fp->face_input >= 0 && index > (unsigned)fp->face_input);
+}
+
 static void
 emit_tgsi_declaration(struct grate_fp_shader *fp, const struct tgsi_full_declaration *decl)
 {
@@ -1865,14 +1881,16 @@ emit_tgsi_declaration(struct grate_fp_shader *fp, const struct tgsi_full_declara
           * position registers, see grate_tgsi_to_fp() */
          fp->position_input = decl->Range.First;
          fp->position_sysval = 0;
-      } else if (fp->position_input >= 0 &&
-                 decl->Range.First > (unsigned)fp->position_input) {
-         struct tgsi_full_declaration shifted = *decl;
-         shifted.Range.First--;
-         shifted.Range.Last--;
-         emit_tgsi_input(fp, &shifted);
+      } else if (decl->Declaration.Semantic &&
+                 decl->Semantic.Name == TGSI_SEMANTIC_FACE) {
+         /* gl_FrontFacing is not a varying either, see grate_tgsi_to_fp() */
+         fp->face_input = decl->Range.First;
       } else {
-         emit_tgsi_input(fp, decl);
+         struct tgsi_full_declaration shifted = *decl;
+         const unsigned shift = input_shift(fp, decl->Range.First);
+         shifted.Range.First -= shift;
+         shifted.Range.Last -= shift;
+         emit_tgsi_input(fp, &shifted);
       }
       break;
    case TGSI_FILE_SYSTEM_VALUE:
@@ -2616,6 +2634,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    fp->uses_derivatives = false;
    fp->position_sysval = -1;
    fp->position_input = -1;
+   fp->face_input = -1;
    memset(fp->input_key, 0, sizeof(fp->input_key));
    fp->avoid_rows = false;
    fp->register_pressure = false;
@@ -2669,9 +2688,21 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       }
    }
 
+   /* gl_FrontFacing: reads of the FACE input become reads of a temporary,
+    * filled at the start of the program (below) */
+   int face_temp = -1;
+   if (fp->face_input >= 0) {
+      if (fp->num_temporaries < GRATE_FP_MAX_TEMPS) {
+         face_temp = fp->num_temporaries++;
+      } else {
+         fprintf(stderr, "GRATE FRAG: no temporary left for gl_FrontFacing\n");
+         fp->allocation_failed = true;
+      }
+   }
+
    /* gl_FragCoord: reads of the POSITION input become reads of the position
-    * system value, and the inputs after it move down by one */
-   if (fp->position_input >= 0) {
+    * system value; the inputs after it and after FACE move down */
+   if (fp->position_input >= 0 || face_temp >= 0) {
       util_dynarray_foreach (&instructions, struct tgsi_full_instruction,
                              pos_inst) {
          for (unsigned i = 0; i < pos_inst->Instruction.NumSrcRegs; i++) {
@@ -2681,11 +2712,17 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
             if (reg->Index == fp->position_input) {
                reg->File = TGSI_FILE_SYSTEM_VALUE;
                reg->Index = 0;
-            } else if (reg->Index > fp->position_input) {
-               reg->Index--;
+            } else if (reg->Index == fp->face_input) {
+               reg->File = TGSI_FILE_TEMPORARY;
+               reg->Index = face_temp;
+            } else {
+               reg->Index -= input_shift(fp, reg->Index);
             }
          }
       }
+   }
+
+   if (fp->position_input >= 0) {
 
       /* gl_FragCoord comes from two places. x and y: the position registers
        * hold the integer pixel coordinates plus 8192 (measured: R72 is
@@ -2800,6 +2837,47 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
          memmove(code + nfill, code, count * sizeof(*code));
          memcpy(code, moved, nfill * sizeof(*code));
       }
+   }
+
+   /* gl_FrontFacing: ALU source register R75 tells the two windings apart
+    * (grate-facing-test; NVIDIA's compiler knows a FACE input too). FACE is
+    * R75 * scale + offset, with the scale and the offset the driver
+    * supplies, see grate_fp_driver_constant(); the compiler has no MAD. */
+   if (face_temp >= 0) {
+      struct tgsi_full_instruction face;
+      memset(&face, 0, sizeof(face));
+      face.Instruction.Type = TGSI_TOKEN_TYPE_INSTRUCTION;
+      face.Instruction.NrTokens = 1;
+      face.Instruction.Opcode = TGSI_OPCODE_MUL;
+      face.Instruction.NumDstRegs = 1;
+      face.Instruction.NumSrcRegs = 2;
+      face.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+      face.Dst[0].Register.Index = face_temp;
+      face.Dst[0].Register.WriteMask = TGSI_WRITEMASK_X; /* TGSI: FACE.x */
+      face.Src[0].Register.File = TGSI_FILE_SYSTEM_VALUE;
+      face.Src[0].Register.Index = FP_FACE_SYSVAL;
+      face.Src[1].Register.File = TGSI_FILE_CONSTANT;
+      face.Src[1].Register.Index = GRATE_FP_DRIVER_FACE_SCALE / 4;
+      face.Src[1].Register.SwizzleX = face.Src[1].Register.SwizzleY =
+         face.Src[1].Register.SwizzleZ = face.Src[1].Register.SwizzleW =
+            GRATE_FP_DRIVER_FACE_SCALE % 4;
+      struct tgsi_full_instruction offset = face;
+      offset.Instruction.Opcode = TGSI_OPCODE_ADD;
+      offset.Src[0].Register.File = TGSI_FILE_TEMPORARY;
+      offset.Src[0].Register.Index = face_temp;
+      offset.Src[1].Register.SwizzleX = offset.Src[1].Register.SwizzleY =
+         offset.Src[1].Register.SwizzleZ = offset.Src[1].Register.SwizzleW =
+            GRATE_FP_DRIVER_FACE_OFFSET % 4;
+      util_dynarray_append_typed(&instructions, struct tgsi_full_instruction,
+                                 face);
+      util_dynarray_append_typed(&instructions, struct tgsi_full_instruction,
+                                 offset);
+      struct tgsi_full_instruction *code = instructions.data;
+      unsigned count = util_dynarray_num_elements(
+         &instructions, struct tgsi_full_instruction);
+      memmove(code + 2, code, (count - 2) * sizeof(*code));
+      code[0] = face;
+      code[1] = offset;
    }
 
    util_dynarray_foreach (&instructions, struct tgsi_full_instruction,

@@ -56,10 +56,14 @@ grate_fp_constant_id(unsigned index)
 /* Constants the driver supplies, not the application: a constant whose word is
  * GRATE_FP_DRIVER_WORD_BASE + n takes the value of driver constant n when the
  * bank is uploaded (grate_state.c). 0: the viewport's depth scale, 1: its depth
- * translate (what gl_FragCoord.z needs). */
+ * translate (what gl_FragCoord.z needs), 2 and 3: the scale and the offset
+ * that make the facing register positive on front faces and negative on back
+ * ones (gl_FrontFacing). */
 #define GRATE_FP_DRIVER_WORD_BASE 0x1c000 /* vec4 index 0x7000: a TGSI register index has 16 bits */
 #define GRATE_FP_DRIVER_Z_SCALE   (GRATE_FP_DRIVER_WORD_BASE + 0)
 #define GRATE_FP_DRIVER_Z_OFFSET  (GRATE_FP_DRIVER_WORD_BASE + 1)
+#define GRATE_FP_DRIVER_FACE_SCALE  (GRATE_FP_DRIVER_WORD_BASE + 2)
+#define GRATE_FP_DRIVER_FACE_OFFSET (GRATE_FP_DRIVER_WORD_BASE + 3)
 #define GRATE_FP_UNIFORM_COMPONENTS 256
 
 /* Vertex exports (VPE output registers, the VC rows of the setup unit's
@@ -223,6 +227,9 @@ struct grate_fp_shader {
    /* index of the fragment input with the POSITION semantic (gl_FragCoord), -1 none; it
     * is not a varying: the inputs after it are numbered one lower */
    int position_input;
+   /* index of the fragment input with the FACE semantic (gl_FrontFacing), -1
+    * none; not a varying either: the inputs after it are numbered one lower */
+   int face_input;
    /* the link key of every fragment input (after the gl_FragCoord shift) */
    uint16_t input_key[16];
    bool register_pressure;
