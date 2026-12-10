@@ -1439,10 +1439,17 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
             util_logbase2_ceil(res->b.width0));
          aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_LOG2_HEIGHT(
             util_logbase2_ceil(res->b.height0));
-         if (!mipmaps)
-            aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_BASE_LEVEL_ONLY(
-                      TGR3D_STATE_ENABLED) |
-                   TGR3D_TEX_TEXDESC_NPOT_AUX_LOD_MAX(1);
+         /* Without mipmaps the LOD is clamped to level 0. BASE_LEVEL_ONLY
+          * is set only for cube maps: with it, an NPOT texture is always
+          * filtered with the magnification filter (measured), even 8x
+          * minified, but without it the faces of an NPOT cube map (an
+          * array) are fetched at the wrong place. */
+         if (!mipmaps) {
+            aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_LOD_MAX(1);
+            if (res->b.target == PIPE_TEXTURE_CUBE)
+               aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_BASE_LEVEL_ONLY(
+                  TGR3D_STATE_ENABLED);
+         }
          GRATE_PUSHBUF_WORD(
             ptr, host1x_opcode_incr(REG_TGR3D_TEX_TEXDESC_NPOT_AUX(i), 1));
          GRATE_PUSHBUF_WORD(ptr, aux);
