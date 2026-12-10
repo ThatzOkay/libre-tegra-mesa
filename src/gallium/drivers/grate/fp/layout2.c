@@ -91,6 +91,7 @@ struct l2_op {
    unsigned pair_mask; /* register pairs a fetch may use: 1 R0/R1, 2 R2/R3
                           (only with dyn_pair, else pair_mask is the pair) */
    bool tex_hi;        /* a fetch of fixed pair: R2/R3 instead of R0/R1 */
+   bool tex_layer;     /* an array fetch: also reads the layer, in R2 */
    bool dead;   /* folded away */
    int step, packet, slot;
 };
@@ -438,12 +439,18 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
       if (instr->tex & (1 << 10)) {
          /* a biased fetch (bit 12) also reads the bias register, which this
           * layout does not model: the old layout places it */
-         if ((instr->tex & (0x10 | (1 << 12))) || instr->tex_layer) {
+         /* An array fetch was right on the tablet with one row of
+          * registers only: with two (shaders.random.texture.fragment.10)
+          * the image was wrong though the evaluator found the layout equal
+          * to the sequential program. */
+         if ((instr->tex & (0x10 | (1 << 12))) ||
+             (instr->tex_layer && s->rows != 1)) {
             ok = false;
             break;
          }
          struct l2_op *op = NEWOP(L2_TEX);
          op->tex = instr->tex;
+         op->tex_layer = instr->tex_layer;
          int oi = s->num_ops++;
          /* The interpolation unit reads lane k of the varying for register
           * k, so a fetch whose coordinates are interpolated again can use
@@ -452,7 +459,9 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
           * use R0/R1. The other fetches may use R2/R3 */
          unsigned mask = 1;
          bool either = false;
-         if (s->reinterp) {
+         /* An array fetch (a lowered cube map) also reads the layer, from
+          * R2 with the coordinates in R0/R1: it keeps that pair. */
+         if (s->reinterp && !instr->tex_layer) {
             bool again = false, all_dup = true;
             unsigned direct = 0;
             for (unsigned k = 0; k < 2; k++) {
@@ -488,7 +497,7 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
             }
          }
          op->pair_mask = mask;
-         const bool rel = s->dyn_pair || either;
+         const bool rel = (s->dyn_pair || either) && !instr->tex_layer;
          const unsigned fixed = rel ? 0 : (mask == 2);
          op->tex_hi = fixed;
          for (unsigned k = 0; k < 2; k++) {
@@ -508,6 +517,18 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
             }
             s->defs[d].pair_rel = rel;
             op->in[op->num_in++] = d;
+         }
+         if (ok && instr->tex_layer) {
+            int d = cur_fp20(&cur, 2);
+            if (d >= 0 && s->defs[d].detached) {
+               d = l2_new_copy(s, d, &ok);
+               if (ok)
+                  s->defs[d].detached = false;
+            }
+            if (!ok || d < 0 || !tie(s, d, oi, 2, -1))
+               ok = false;
+            else
+               op->in[op->num_in++] = d;
          }
          if (!ok)
             break;
@@ -2217,6 +2238,7 @@ l2_rebuild(struct l2 *s, struct grate_fp_shader *fp,
                                ? s->cls_pair[cls_find(s, top->cls)] == 1
                                : top->tex_hi;
             instr->tex = (top->tex & ~0x30u) | (hi ? 0x30u : 0);
+            instr->tex_layer = top->tex_layer;
          }
       for (unsigned i = 0; i < s->num_ops; i++)
          if (s->ops[i].kind == L2_DW && s->ops[i].step == (int)t)
@@ -2382,7 +2404,8 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
          if (!l2_extract(s, fp)) {
             if (verbose)
                fprintf(stderr, "GRATE LAYOUT2: cannot extract the program\n");
-            if (s->detach)
+            /* an array fetch is refused with more than one row only */
+            if (s->detach || rows > 1)
                continue;
             return false;
          }
