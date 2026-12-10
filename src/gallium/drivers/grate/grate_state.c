@@ -502,10 +502,14 @@ grate_create_rasterizer_state(struct pipe_context *pcontext,
 
    so->draw_params = TGR3D_IDX_SET_PRIM_FLAT_VTX(!template->flatshade_first);
 
-   /* normal */
+   /* normal (FBOs). The state tracker flips front_ccw for them, since
+    * their y axis is the other way round; the hardware takes the winding
+    * on screen, which flips with it, so culling uses !front_ccw here as
+    * well (with glCullFace(GL_BACK), an FBO kept the back faces and
+    * dropped the front ones: glmark2's desktop scene drew nothing). */
    so->cull_face[0] = TGR3D_SU_PARAM_FRONT_FACE(!template->front_ccw);
    so->cull_face[0] |= TGR3D_SU_PARAM_CULL(grate_cull_face(template->cull_face,
-                                           template->front_ccw));
+                                           !template->front_ccw));
 
    /* y-inverted */
    so->cull_face[1] = TGR3D_SU_PARAM_FRONT_FACE(template->front_ccw);
