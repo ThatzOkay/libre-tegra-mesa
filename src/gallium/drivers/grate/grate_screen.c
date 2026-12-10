@@ -243,6 +243,9 @@ grate_screen_init_caps(struct grate_screen *screen)
    caps->uma = true;
    caps->can_bind_const_buffer_as_vertex = false; // TODO: probably
    caps->allow_mapped_buffers_during_execution = false; // TODO: probably
+   /* on the CPU: the 2D engine copy of Mesa's blit fallback does not scale
+    * (see grate_generate_mipmap()) */
+   caps->generate_mipmap = true;
    
    // well, not quite. but perhaps close enough?
    caps->fragment_shader_texture_lod = true;
@@ -406,12 +409,6 @@ grate_screen_is_format_supported(struct pipe_screen *pscreen,
    if (target != PIPE_BUFFER && grate_pixel_format(format) < 0)
       return false;
 
-   /* The emulated Z24 formats are Z16NL (+ S8) underneath: no sampling,
-    * because a shader would have to decode Z16NL. */
-   if (grate_format_is_emulated_z24(format) &&
-       (usage & PIPE_BIND_SAMPLER_VIEW))
-      return false;
-
    /* R8 maps to the L8 surface format for sampling only (see grate_pixel_format). */
    if (format == PIPE_FORMAT_R8_UNORM &&
        (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
@@ -470,7 +467,7 @@ grate_screen_query_dmabuf_modifiers(struct pipe_screen *pscreen,
    }
 }
 
-static const nir_shader_compiler_options grate_base_compiler_options = {
+static const nir_shader_compiler_options grate_vertex_compiler_options = {
    /*
    .fuse_ffma32 = true,
    .fuse_ffma64 = true,
@@ -494,6 +491,24 @@ static const nir_shader_compiler_options grate_base_compiler_options = {
    .max_unroll_iterations = 32,
    .lower_fdiv = true,
    .no_integers = true,
+   /* no shifts: without it nir_opt_algebraic turns a multiplication by a
+    * power of two into ishl, which stays an integer SHL */
+   .lower_bitops = true,
+   /* the vertex compiler has no SSG (the fragment compiler rewrites it) */
+   .lower_fsign = true,
+};
+
+/* The fragment unit has SFU SIN and COS, but their argument format (the
+ * PRESIN/PRECOS steps) is not known; until it is, NIR's polynomial from
+ * FRC and multiply-adds stands in. */
+static const nir_shader_compiler_options grate_fragment_compiler_options = {
+   /* the fragment unit has no loops: a loop that is not unrolled is
+    * refused, and a long unrolled one can still fit five epochs */
+   .max_unroll_iterations = 128,
+   .lower_fdiv = true,
+   .no_integers = true,
+   .lower_bitops = true,
+   .lower_sincos = true,
 };
 
 static bool
@@ -545,8 +560,8 @@ grate_screen_create(int fd)
    screen->base.query_dmabuf_modifiers = grate_screen_query_dmabuf_modifiers;
    screen->base.is_dmabuf_modifier_supported = grate_screen_is_dmabuf_modifier_supported;
    
-   screen->base.nir_options[MESA_SHADER_VERTEX] = &grate_base_compiler_options;
-   screen->base.nir_options[MESA_SHADER_FRAGMENT] = &grate_base_compiler_options;
+   screen->base.nir_options[MESA_SHADER_VERTEX] = &grate_vertex_compiler_options;
+   screen->base.nir_options[MESA_SHADER_FRAGMENT] = &grate_fragment_compiler_options;
 
    /* fence functions */
    screen->base.fence_reference = grate_screen_fence_reference;

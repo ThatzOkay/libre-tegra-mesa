@@ -28,6 +28,8 @@ struct grate_framebuffer_state {
    /* The bound depth buffer has a stencil plane, bound as surface
     * STENCIL_SLOT. */
    bool has_stencil;
+   /* colour target 0 is written with red and blue swapped */
+   bool swap_rb;
 };
 
 struct grate_channel {
@@ -56,6 +58,7 @@ struct grate_context {
    struct pipe_constant_buffer constant_buffer[PIPE_MAX_CONSTANT_BUFFERS]; // ??, stolen from other drivers but no idea
 
    uint32_t blend_key; /* grate_fp_blend_key(), 0 = not blending */
+   struct pipe_blend_color blend_color;
 
    /* Dual-source blending is drawn in passes, see fp/blend.h. */
    bool blend_dual;
@@ -78,6 +81,9 @@ struct grate_context {
    uint32_t no_scissor[3];
    uint32_t viewport[10];
    float viewport_z_scale, viewport_z_translate;
+   /* viewport rectangle in framebuffer pixels, for the scissor */
+   int viewport_minx, viewport_miny, viewport_maxx, viewport_maxy;
+   bool has_viewport;
    uint32_t guardband[4];
    bool y_invert;
 };
