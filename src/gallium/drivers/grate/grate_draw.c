@@ -542,6 +542,22 @@ grate_draw_vbo(struct pipe_context *pcontext,
       return;
    }
 
+   /* A program refused as it stands is drawn with the variant that has
+    * the current values of its deciding uniforms inlined. */
+   if (context->fshader->inline_nir) {
+      struct grate_fragment_shader_state *fshader = context->fshader;
+      struct grate_fragment_shader_state *variant =
+         grate_fragment_uniform_variant(context, fshader);
+
+      if (!variant)
+         return;
+      context->fshader = variant;
+      grate_draw_vbo(pcontext, info, drawid_offset, indirect, draws,
+                     num_draws);
+      context->fshader = fshader;
+      return;
+   }
+
    if (context->blend_dual && !context->dual_pass) {
       grate_draw_dual(pcontext, info, drawid_offset, indirect, draws,
                       num_draws);

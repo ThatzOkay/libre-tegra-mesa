@@ -1,7 +1,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "util/bitset.h"
 #include "util/u_dynarray.h"
+#include "util/u_math.h"
 #include "util/u_memory.h"
 
 #include "compiler/nir/nir.h"
@@ -2203,6 +2205,377 @@ grate_nir_lower_cube(nir_shader *nir)
                                        nir_metadata_control_flow, NULL);
 }
 
+/* TGSI of a fragment program from its NIR, which is consumed: the
+ * lowerings the fragment compiler needs, then nir_to_tgsi and the TGSI
+ * rewrites. NULL if nir_to_tgsi fails. */
+static const struct tgsi_token *
+grate_fs_tokens_from_nir(struct pipe_context *pcontext, nir_shader *nir)
+{
+   /* The fragment compiler has no TGSI TXP: divide the coordinates by the
+    * projector here (reciprocal and multiply) and fetch with TEX. NVIDIA's
+    * compiler does the division in the interpolation unit instead. */
+   nir_lower_tex_options lower_txp = {.lower_txp = ~0u};
+   nir_lower_tex(nir, &lower_txp);
+   grate_nir_lower_cube(nir);
+   const struct tgsi_token *tokens = nir_to_tgsi(nir, pcontext->screen);
+
+   if (grate_debug & GRATE_DEBUG_TGSI) {
+      fprintf(stderr, "DEBUG: TGSI:\n");
+      tgsi_dump(tokens, 0);
+      fprintf(stderr, "\n");
+   }
+
+   struct tgsi_token *rewritten = grate_fs_tgsi_transform(tokens);
+   if (rewritten) {
+      FREE((void *)tokens);
+      tokens = rewritten;
+   }
+   return tokens;
+}
+
+/* Scans the program's tokens (so->base.tokens) and compiles them. */
+static bool
+grate_fs_compile_tokens(struct grate_context *context,
+                        struct grate_fragment_shader_state *so)
+{
+   const struct grate_fp_output output = {.mode = GRATE_FP_OUTPUT_SRC0};
+   struct tgsi_shader_info info;
+
+   tgsi_scan_shader(so->base.tokens, &info);
+   so->samplers_used = info.samplers_declared;
+   return grate_compile_fs(context, so, &output);
+}
+
+/*
+ * Uniform variants.
+ *
+ * The fragment unit has no branches and cannot address registers or
+ * constants with a computed index, so a loop is only possible if it can be
+ * unrolled and an array index is lowered to selects on every element. A
+ * loop whose bound is a uniform, or a large array read with an index from
+ * uniforms, gives a program the compiler refuses. NVIDIA's compiler
+ * refuses such loops too (C5013). With the uniforms' values inlined, the
+ * loop has a constant bound and the selects fold. Like radeonsi and zink
+ * (nir_inline_uniforms), but done in the driver, and only for programs
+ * that cannot be compiled otherwise: a program that compiles is never
+ * specialised, so no program that works now changes.
+ */
+
+/* The uniform word component c of a load_uniform with a constant offset
+ * reads: base and offset count vec4 slots, as the state tracker lays out
+ * the uniforms (pipe_caps.packed_uniforms is not set). */
+static unsigned
+grate_uniform_dw(nir_intrinsic_instr *intr, unsigned c)
+{
+   return (nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0])) * 4 + c;
+}
+
+static bool
+grate_is_inlinable_load(nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_load_uniform &&
+          nir_src_is_const(intr->src[0]) && intr->def.bit_size == 32;
+}
+
+/* Whether a value depends on constants and uniforms (loads with a constant
+ * offset) only. Memo per SSA def: 0 not visited, 1 in progress, 2 yes,
+ * 3 no. A def in progress counts as yes: a loop induction variable whose
+ * start and step are uniform or constant. If that guess is wrong, a
+ * condition just doesn't fold in the variant. */
+static bool
+grate_def_is_uniform(nir_def *def, uint8_t *memo)
+{
+   if (memo[def->index])
+      return memo[def->index] != 3;
+   memo[def->index] = 1;
+
+   nir_instr *instr = nir_def_instr(def);
+   bool uniform = false;
+
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      uniform = true;
+      break;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      uniform = true;
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs && uniform;
+           i++)
+         uniform = grate_def_is_uniform(alu->src[i].src.ssa, memo);
+      break;
+   }
+   case nir_instr_type_phi:
+      uniform = true;
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+         if (!grate_def_is_uniform(src->src.ssa, memo)) {
+            uniform = false;
+            break;
+         }
+      }
+      break;
+   case nir_instr_type_intrinsic: {
+      uniform = grate_is_inlinable_load(nir_instr_as_intrinsic(instr));
+      break;
+   }
+   default:
+      break;
+   }
+
+   memo[def->index] = uniform ? 2 : 3;
+   return uniform;
+}
+
+struct grate_inline_search {
+   uint8_t *memo;
+   BITSET_WORD *seen; /* 4 bits per SSA def: the components collected */
+   unsigned num;
+   uint16_t dw[GRATE_FS_MAX_INLINE];
+   bool too_many;
+};
+
+/* Records the uniform words component c of def is computed from. */
+static void
+grate_collect_uniforms(struct grate_inline_search *search, nir_def *def,
+                       unsigned c)
+{
+   if (BITSET_TEST(search->seen, def->index * 4 + c))
+      return;
+   BITSET_SET(search->seen, def->index * 4 + c);
+
+   nir_instr *instr = nir_def_instr(def);
+
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+      if (alu->op == nir_op_mov) {
+         grate_collect_uniforms(search, alu->src[0].src.ssa,
+                                alu->src[0].swizzle[c]);
+      } else if (nir_op_is_vec(alu->op)) {
+         grate_collect_uniforms(search, alu->src[c].src.ssa,
+                                alu->src[c].swizzle[0]);
+      } else {
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+            unsigned size = nir_op_infos[alu->op].input_sizes[i];
+            if (!size) {
+               grate_collect_uniforms(search, alu->src[i].src.ssa,
+                                      alu->src[i].swizzle[c]);
+            } else {
+               for (unsigned j = 0; j < size; j++)
+                  grate_collect_uniforms(search, alu->src[i].src.ssa,
+                                         alu->src[i].swizzle[j]);
+            }
+         }
+      }
+   } else if (instr->type == nir_instr_type_phi) {
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr))
+         grate_collect_uniforms(search, src->src.ssa, c);
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (!grate_is_inlinable_load(intr))
+         return;
+      unsigned dw = grate_uniform_dw(intr, c);
+      for (unsigned i = 0; i < search->num; i++) {
+         if (search->dw[i] == dw)
+            return;
+      }
+      if (search->num == GRATE_FS_MAX_INLINE || dw > UINT16_MAX) {
+         search->too_many = true;
+         return;
+      }
+      search->dw[search->num++] = dw;
+   }
+}
+
+static void
+grate_inline_condition(struct grate_inline_search *search, nir_src *cond,
+                       unsigned c)
+{
+   if (grate_def_is_uniform(cond->ssa, search->memo))
+      grate_collect_uniforms(search, cond->ssa, c);
+}
+
+/* The uniform words that decide the program's if conditions (loop exits
+ * among them) and select conditions, if every one of such a condition's
+ * sources is a constant or a uniform. Returns how many, 0 if none or more
+ * than GRATE_FS_MAX_INLINE. */
+static unsigned
+grate_find_inline_uniforms(nir_shader *nir, uint16_t *dw)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_index_ssa_defs(impl);
+
+   struct grate_inline_search search = {
+      .memo = CALLOC(impl->ssa_alloc, 1),
+      .seen = CALLOC(BITSET_WORDS(impl->ssa_alloc * 4), sizeof(BITSET_WORD)),
+   };
+   if (!search.memo || !search.seen) {
+      FREE(search.memo);
+      FREE(search.seen);
+      return 0;
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_bcsel)
+            continue;
+         for (unsigned c = 0; c < alu->def.num_components; c++)
+            grate_inline_condition(&search, &alu->src[0].src,
+                                   alu->src[0].swizzle[c]);
+      }
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif)
+         grate_inline_condition(&search, &nif->condition, 0);
+   }
+
+   FREE(search.memo);
+   FREE(search.seen);
+   if (search.too_many)
+      return 0;
+   memcpy(dw, search.dw, search.num * sizeof(*dw));
+   return search.num;
+}
+
+/* Replaces the components of uniform loads that read one of the words
+ * dw[] with values[]. (nir_inline_uniforms does this for load_ubo; the
+ * uniforms of this driver are lowered to UBOs only in nir_to_tgsi.) */
+static void
+grate_inline_uniforms(nir_shader *nir, unsigned num, const uint16_t *dw,
+                      const uint32_t *values)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (!grate_is_inlinable_load(intr))
+            continue;
+
+         /* Without native integers the state tracker stores int uniforms
+          * as floats, and the integer operations on them become float ones
+          * only in nir_to_tgsi: an int load is inlined as the integer. */
+         nir_alu_type base =
+            nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+         bool is_int = base == nir_type_int || base == nir_type_uint;
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+         bool any = false;
+         b.cursor = nir_after_instr(instr);
+         for (unsigned c = 0; c < intr->def.num_components; c++) {
+            unsigned word = grate_uniform_dw(intr, c);
+            comps[c] = NULL;
+            for (unsigned i = 0; i < num; i++) {
+               if (dw[i] == word) {
+                  comps[c] = nir_imm_int(&b, is_int ? (int32_t)uif(values[i])
+                                                    : values[i]);
+                  any = true;
+               }
+            }
+            if (!comps[c])
+               comps[c] = nir_channel(&b, &intr->def, c);
+         }
+         if (!any)
+            continue;
+         nir_def *vec = nir_vec(&b, comps, intr->def.num_components);
+         nir_def_rewrite_uses_after(&intr->def, vec);
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+/* After the uniforms are inlined: fold the conditions they decide, and
+ * unroll the loops whose bound became constant. */
+static void
+grate_fs_opt_inlined(nir_shader *nir)
+{
+   bool progress;
+
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+   } while (progress);
+}
+
+static void
+grate_free_fs(struct grate_fragment_shader_state *shader);
+
+/**
+ * The variant of a program with uniform words inlined (see above) for
+ * their values in the bound constant buffer, compiled on first use. NULL
+ * if it cannot be compiled.
+ */
+struct grate_fragment_shader_state *
+grate_fragment_uniform_variant(struct grate_context *context,
+                               struct grate_fragment_shader_state *shader)
+{
+   const struct pipe_constant_buffer *cb =
+      &context->constant_buffer[MESA_SHADER_FRAGMENT];
+   uint32_t values[GRATE_FS_MAX_INLINE] = {0};
+   struct grate_fragment_shader_state *variant, **link;
+
+   for (unsigned i = 0; i < shader->num_inline; i++) {
+      unsigned offset = shader->inline_dw[i] * 4;
+      if (cb->user_buffer && offset + 4 <= cb->buffer_size)
+         memcpy(&values[i],
+                (const uint8_t *)cb->user_buffer + cb->buffer_offset + offset,
+                4);
+   }
+
+   for (link = &shader->uniform_variants; (variant = *link);
+        link = &variant->next_uniform) {
+      if (!memcmp(variant->inline_values, values,
+                  shader->num_inline * sizeof(*values))) {
+         /* most recently used first */
+         *link = variant->next_uniform;
+         variant->next_uniform = shader->uniform_variants;
+         shader->uniform_variants = variant;
+         return variant->failed ? NULL : variant;
+      }
+   }
+
+   variant = CALLOC_STRUCT(grate_fragment_shader_state);
+   if (!variant)
+      return NULL;
+   memcpy(variant->inline_values, values, sizeof(values));
+
+   nir_shader *nir = nir_shader_clone(NULL, shader->inline_nir);
+   grate_inline_uniforms(nir, shader->num_inline, shader->inline_dw, values);
+   grate_fs_opt_inlined(nir);
+   variant->base.type = PIPE_SHADER_IR_TGSI;
+   variant->base.tokens = grate_fs_tokens_from_nir(&context->base, nir);
+   variant->failed =
+      !variant->base.tokens || !grate_fs_compile_tokens(context, variant);
+   if (variant->failed)
+      grate_loge("cannot compile the fragment program with its uniforms "
+                 "inlined either\n");
+
+   variant->next_uniform = shader->uniform_variants;
+   shader->uniform_variants = variant;
+   if (++shader->num_uniform_variants > GRATE_FS_MAX_UNIFORM_VARIANTS) {
+      struct grate_fragment_shader_state **last = &shader->uniform_variants;
+      while ((*last)->next_uniform)
+         last = &(*last)->next_uniform;
+      FREE((void *)(*last)->base.tokens);
+      grate_free_fs(*last);
+      *last = NULL;
+      shader->num_uniform_variants--;
+   }
+   return variant->failed ? NULL : variant;
+}
+
 static void *
 grate_create_fs_state(struct pipe_context *pcontext,
                       const struct pipe_shader_state *template)
@@ -2211,7 +2584,7 @@ grate_create_fs_state(struct pipe_context *pcontext,
    struct grate_context *context = grate_context(pcontext);
    struct grate_fragment_shader_state *so =
       CALLOC_STRUCT(grate_fragment_shader_state);
-   const struct grate_fp_output output = {.mode = GRATE_FP_OUTPUT_SRC0};
+   nir_shader *nir = NULL;
 
    if (!so)
       return NULL;
@@ -2219,49 +2592,45 @@ grate_create_fs_state(struct pipe_context *pcontext,
    so->base = *template;
 
    if (template->type == PIPE_SHADER_IR_NIR) {
-      /* The fragment compiler has no TGSI TXP: divide the coordinates by the
-       * projector here (reciprocal and multiply) and fetch with TEX. NVIDIA's
-       * compiler does the division in the interpolation unit instead. */
-      nir_lower_tex_options lower_txp = {.lower_txp = ~0u};
-      nir_lower_tex(template->ir.nir, &lower_txp);
-      grate_nir_lower_cube(template->ir.nir);
-      so->base.tokens = nir_to_tgsi(template->ir.nir, pcontext->screen);
+      nir = nir_shader_clone(NULL, template->ir.nir);
+      so->base.tokens = grate_fs_tokens_from_nir(pcontext, template->ir.nir);
       so->base.type = PIPE_SHADER_IR_TGSI;
-   }
-
-   if (grate_debug & GRATE_DEBUG_TGSI) {
-      fprintf(stderr, "DEBUG: TGSI:\n");
-      tgsi_dump(so->base.tokens, 0);
-      fprintf(stderr, "\n");
-   }
-
-   {
-      struct tgsi_token *rewritten = grate_fs_tgsi_transform(so->base.tokens);
-      if (rewritten) {
-         if (template->type == PIPE_SHADER_IR_NIR)
-            FREE((void *)so->base.tokens);
-         so->base.tokens = rewritten;
+   } else {
+      if (grate_debug & GRATE_DEBUG_TGSI) {
+         fprintf(stderr, "DEBUG: TGSI:\n");
+         tgsi_dump(so->base.tokens, 0);
+         fprintf(stderr, "\n");
       }
+      struct tgsi_token *rewritten = grate_fs_tgsi_transform(so->base.tokens);
+      if (rewritten)
+         so->base.tokens = rewritten;
    }
 
-   {
-      struct tgsi_shader_info info;
-      tgsi_scan_shader(so->base.tokens, &info);
-      so->samplers_used = info.samplers_declared;
+   if (so->base.tokens && grate_fs_compile_tokens(context, so)) {
+      ralloc_free(nir);
+      return so;
    }
 
-   if (!grate_compile_fs(context, so, &output)) {
-      grate_report_compile_error(template, "the fragment program is too "
-                                           "large or uses something the "
-                                           "hardware compiler does not "
-                                           "support");
-      if (so->base.tokens != template->tokens)
-         FREE((void *)so->base.tokens);
-      FREE(so);
-      return NULL;
+   /* Refused: keep the NIR for uniform variants if they can help. Then
+    * the program is not reported as a compile error: whether it can be
+    * drawn depends on the uniforms' values at draw time. */
+   if (nir) {
+      so->num_inline = grate_find_inline_uniforms(nir, so->inline_dw);
+      if (so->num_inline) {
+         so->inline_nir = nir;
+         return so;
+      }
+      ralloc_free(nir);
    }
 
-   return so;
+   grate_report_compile_error(template, "the fragment program is too "
+                                        "large or uses something the "
+                                        "hardware compiler does not "
+                                        "support");
+   if (so->base.tokens != template->tokens)
+      FREE((void *)so->base.tokens);
+   FREE(so);
+   return NULL;
 }
 
 /**
@@ -2310,11 +2679,12 @@ grate_bind_fs_state(struct pipe_context *pcontext, void *so)
    grate_context(pcontext)->fshader = so;
 }
 
+/* Frees a program and its variants, but not its tokens: a dual variant
+ * shares them with its program, and the state tracker owns those of a
+ * TGSI program. A uniform variant's own tokens are freed with it. */
 static void
-grate_delete_fs_state(struct pipe_context *pcontext, void *so)
+grate_free_fs(struct grate_fragment_shader_state *shader)
 {
-   struct grate_fragment_shader_state *shader = so;
-   grate_trace();
    FREE(shader->blob.commands);
    if (shader->info.epochs) {
       grate_bo_unref(shader->info.epochs->program_bo);
@@ -2326,8 +2696,16 @@ grate_delete_fs_state(struct pipe_context *pcontext, void *so)
       struct grate_fragment_shader_state *variant = shader->dual_variants;
 
       shader->dual_variants = variant->next_dual;
-      grate_delete_fs_state(pcontext, variant);
+      grate_free_fs(variant);
    }
+   while (shader->uniform_variants) {
+      struct grate_fragment_shader_state *variant = shader->uniform_variants;
+
+      shader->uniform_variants = variant->next_uniform;
+      FREE((void *)variant->base.tokens);
+      grate_free_fs(variant);
+   }
+   ralloc_free(shader->inline_nir);
    while (shader->variants) {
       struct grate_blend_variant *variant = shader->variants;
 
@@ -2342,6 +2720,13 @@ grate_delete_fs_state(struct pipe_context *pcontext, void *so)
       FREE(variant);
    }
    FREE(shader);
+}
+
+static void
+grate_delete_fs_state(struct pipe_context *pcontext, void *so)
+{
+   grate_trace();
+   grate_free_fs(so);
 }
 
 void
