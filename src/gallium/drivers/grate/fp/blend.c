@@ -34,14 +34,29 @@
  *
  *  - A factor built from values that can already be read (for example
  *    INV_DST_ALPHA) is one row in blend_factors[].
- *  - A new value (the blend constant from a uniform, the second fragment
- *    output of dual-source blending) is a member of enum blend_value and a
- *    case in blend_value_operand(); the epilogue also has to make that value
- *    readable, which grate_program.c does by placing it in a register that
- *    survives the destination read.
+ *  - A new value (like the second fragment output of dual-source blending)
+ *    is a member of enum blend_value and a case in blend_value_operand();
+ *    the epilogue also has to make that value readable in a register that
+ *    survives the destination read. The blend constant and one minus it
+ *    are in slots of the scalar constant bank (GRATE_FP_BLEND_CONST_SLOT,
+ *    GRATE_FP_BLEND_INV_CONST_SLOT), which the draw writes when the key
+ *    uses them.
+ *  - SRC_ALPHA_SATURATE, f = min(As, 1 - Ad), is a source factor that is
+ *    not a value that can be read: it is computed first, and so is the
+ *    destination term, because the products of a slot are A * B and C * D
+ *    with D next to C, and src and f are not next to each other:
+ *       H = dst * Fd  (global register 16 + position, if Fd is not ONE
+ *                      or ZERO)
+ *       f             (global register 16 + a position without H)
+ *       out = src * f + H (or dst, or 0)           packet, nop, packet
+ *    The alpha factor is ONE then, or a separate one, the same shape with
+ *    src * Fs. When every position needs H, f has no slot in the first
+ *    packet: it is computed in the second one, and the last reads it from
+ *    the forwarding register of its slot (R24), as a step holds at most
+ *    three packets.
  *  - A new equation is a row in blend_funcs[] if it is a signed sum of the
- *    two products. MIN and MAX are different ALU ops and need their own
- *    branch in grate_fp_blend_alu().
+ *    two products. MIN and MAX (which ignore the factors) are the ALU's
+ *    MIN and MAX ops, a branch of their own in grate_fp_blend_alu().
  *
  * Whatever is not in a table makes grate_fp_blend_key() return 0, and the
  * caller logs the complete state, so nothing is drawn wrongly without a
@@ -55,6 +70,8 @@ enum blend_value {
    BLEND_VALUE_SRC_ALPHA,
    BLEND_VALUE_DST_COLOR,
    BLEND_VALUE_DST_ALPHA,
+   BLEND_VALUE_CONST_COLOR,
+   BLEND_VALUE_CONST_ALPHA,
 };
 
 static const struct {
@@ -72,6 +89,10 @@ static const struct {
    {PIPE_BLENDFACTOR_INV_DST_COLOR, BLEND_VALUE_DST_COLOR, true},
    {PIPE_BLENDFACTOR_DST_ALPHA, BLEND_VALUE_DST_ALPHA, false},
    {PIPE_BLENDFACTOR_INV_DST_ALPHA, BLEND_VALUE_DST_ALPHA, true},
+   {PIPE_BLENDFACTOR_CONST_COLOR, BLEND_VALUE_CONST_COLOR, false},
+   {PIPE_BLENDFACTOR_INV_CONST_COLOR, BLEND_VALUE_CONST_COLOR, true},
+   {PIPE_BLENDFACTOR_CONST_ALPHA, BLEND_VALUE_CONST_ALPHA, false},
+   {PIPE_BLENDFACTOR_INV_CONST_ALPHA, BLEND_VALUE_CONST_ALPHA, true},
 };
 
 static const struct {
@@ -150,6 +171,13 @@ blend_value_operand(enum blend_value value, unsigned p)
       src.index = 1;
       src.sub_reg_select_high = true;
       return src;
+   case BLEND_VALUE_CONST_COLOR:
+   case BLEND_VALUE_CONST_ALPHA:
+      /* the scalar constant bank, one FP20 value per storage position */
+      src.index = 32 + GRATE_FP_BLEND_CONST_SLOT +
+                  (value == BLEND_VALUE_CONST_ALPHA ? 3 : p);
+      src.datatype = FP_DATATYPE_FP20;
+      return src;
    }
    UNREACHABLE("invalid blend value");
 }
@@ -164,7 +192,12 @@ blend_factor_operand(enum pipe_blendfactor factor, unsigned p,
          continue;
 
       *src = blend_value_operand(blend_factors[i].value, p);
-      if (blend_factors[i].invert) {
+      if (blend_factors[i].invert &&
+          (blend_factors[i].value == BLEND_VALUE_CONST_COLOR ||
+           blend_factors[i].value == BLEND_VALUE_CONST_ALPHA)) {
+         /* 1 - constant is in the bank too */
+         src->index += GRATE_FP_BLEND_INV_CONST_SLOT - GRATE_FP_BLEND_CONST_SLOT;
+      } else if (blend_factors[i].invert) {
          /* 1 - x, as the premultiplied epilogue always did it */
          src->minus_one = true;
          src->negate = true;
@@ -175,8 +208,43 @@ blend_factor_operand(enum pipe_blendfactor factor, unsigned p,
 }
 
 static bool
+factor_is_constant(enum pipe_blendfactor factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_CONST_COLOR:
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+grate_fp_blend_uses_constant(uint32_t key)
+{
+   if (!(key & KEY_VALID))
+      return false;
+
+   return factor_is_constant((key >> KEY_RGB_SRC_SHIFT) & KEY_FACTOR_MASK) ||
+          factor_is_constant((key >> KEY_RGB_DST_SHIFT) & KEY_FACTOR_MASK) ||
+          factor_is_constant((key >> KEY_ALPHA_SRC_SHIFT) & KEY_FACTOR_MASK) ||
+          factor_is_constant((key >> KEY_ALPHA_DST_SHIFT) & KEY_FACTOR_MASK);
+}
+
+/* MIN and MAX ignore the factors: out = min(src, dst), one ALU op */
+static bool
+func_is_minmax(enum pipe_blend_func func)
+{
+   return func == PIPE_BLEND_MIN || func == PIPE_BLEND_MAX;
+}
+
+static bool
 blend_func_supported(enum pipe_blend_func func)
 {
+   if (func_is_minmax(func))
+      return true;
    for (unsigned i = 0; i < ARRAY_SIZE(blend_funcs); i++) {
       if (blend_funcs[i].func == func)
          return true;
@@ -210,25 +278,50 @@ grate_fp_blend_key(const struct pipe_rt_blend_state *rt)
        !blend_func_supported(rt->alpha_func))
       return 0;
 
+   /* the factors of MIN and MAX do not matter: one key for all */
+   enum pipe_blendfactor rgb_src = rt->rgb_src_factor;
+   enum pipe_blendfactor rgb_dst = rt->rgb_dst_factor;
+   enum pipe_blendfactor alpha_src = rt->alpha_src_factor;
+   enum pipe_blendfactor alpha_dst = rt->alpha_dst_factor;
+   if (func_is_minmax(rt->rgb_func))
+      rgb_src = rgb_dst = PIPE_BLENDFACTOR_ONE;
+   if (func_is_minmax(rt->alpha_func))
+      alpha_src = alpha_dst = PIPE_BLENDFACTOR_ONE;
+
    for (unsigned p = 0; p < 4; p++) {
       bool alpha = p == 3;
-      enum pipe_blendfactor src =
-         alpha ? rt->alpha_src_factor : rt->rgb_src_factor;
-      enum pipe_blendfactor dst =
-         alpha ? rt->alpha_dst_factor : rt->rgb_dst_factor;
+      enum pipe_blendfactor src = alpha ? alpha_src : rgb_src;
+      enum pipe_blendfactor dst = alpha ? alpha_dst : rgb_dst;
 
-      if (!blend_factor_operand(src, p, &probe) ||
+      if ((src != PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE &&
+           !blend_factor_operand(src, p, &probe)) ||
           !blend_factor_operand(dst, p, &probe))
          return 0;
    }
 
-   return KEY_VALID | rt->rgb_func << KEY_RGB_FUNC_SHIFT |
+   uint32_t key = KEY_VALID | rt->rgb_func << KEY_RGB_FUNC_SHIFT |
           rt->alpha_func << KEY_ALPHA_FUNC_SHIFT |
-          rt->rgb_src_factor << KEY_RGB_SRC_SHIFT |
-          rt->rgb_dst_factor << KEY_RGB_DST_SHIFT |
-          rt->alpha_src_factor << KEY_ALPHA_SRC_SHIFT |
-          rt->alpha_dst_factor << KEY_ALPHA_DST_SHIFT |
+          rgb_src << KEY_RGB_SRC_SHIFT |
+          rgb_dst << KEY_RGB_DST_SHIFT |
+          alpha_src << KEY_ALPHA_SRC_SHIFT |
+          alpha_dst << KEY_ALPHA_DST_SHIFT |
           (rt->colormask & KEY_COLORMASK_MASK) << KEY_COLORMASK_SHIFT;
+
+   /* not every combination with SRC_ALPHA_SATURATE fits the packets */
+   uint32_t words[GRATE_FP_BLEND_MAX_PACKETS * 8];
+   return grate_fp_blend_alu(key, 0, words) ? key : 0;
+}
+
+uint32_t
+grate_fp_blend_key_swap_rb(uint32_t key)
+{
+   uint32_t red = PIPE_MASK_R << KEY_COLORMASK_SHIFT;
+   uint32_t blue = PIPE_MASK_B << KEY_COLORMASK_SHIFT;
+
+   if (!(key & KEY_VALID))
+      return key;
+   return (key & ~(red | blue)) | ((key & red) ? blue : 0) |
+          ((key & blue) ? red : 0);
 }
 
 /* Move the operands that name R0-R3 to the registers of row `row`. */
@@ -249,7 +342,8 @@ grate_fp_blend_alu(uint32_t key, unsigned row,
    struct fp_alu_instr packets[GRATE_FP_BLEND_MAX_PACKETS][4] = {{{0}}};
    struct fp_alu_src_operand fs[4], fd[4];
    enum pipe_blend_func func[4];
-   bool general = false;
+   bool general = false, general_at[4] = {false}, saturate[4] = {false};
+   bool any_saturate = false;
    unsigned num_packets;
    unsigned colormask = (key >> KEY_COLORMASK_SHIFT) & KEY_COLORMASK_MASK;
 
@@ -275,15 +369,94 @@ grate_fp_blend_alu(uint32_t key, unsigned row,
          func[p] = PIPE_BLEND_ADD;
       }
 
+      /* min(As, 1 - Ad) for RGB, 1 for alpha */
+      if (src_factor == PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE &&
+          !func_is_minmax(func[p])) {
+         if (alpha) {
+            src_factor = PIPE_BLENDFACTOR_ONE;
+         } else {
+            saturate[p] = any_saturate = true;
+            src_factor = PIPE_BLENDFACTOR_ONE; /* fs[p] is not used */
+         }
+      }
+
       if (!blend_factor_operand(src_factor, p, &fs[p]) ||
           !blend_factor_operand(dst_factor, p, &fd[p]))
          return 0;
 
-      general |= src_factor != PIPE_BLENDFACTOR_ONE &&
-                 src_factor != PIPE_BLENDFACTOR_ZERO;
+      general_at[p] = !func_is_minmax(func[p]) &&
+                      src_factor != PIPE_BLENDFACTOR_ONE &&
+                      src_factor != PIPE_BLENDFACTOR_ZERO;
+      general |= general_at[p];
    }
 
-   if (general) {
+   /* With SRC_ALPHA_SATURATE the source term of every position is the
+    * A * B of the last packet: src * f, or src * Fs for a separate alpha
+    * factor. The destination term is the C: dst, 0, or H = dst * Fd from the
+    * first packet, where f takes a slot too. */
+   bool need_h[4] = {false};
+   unsigned f_slot = 4, f_packet = 0, f_reg = 0;
+   if (any_saturate) {
+      for (unsigned p = 0; p < 4; p++)
+         need_h[p] = (saturate[p] || general_at[p]) && fd[p].index != 31;
+      for (unsigned p = 0; p < 4 && f_slot == 4; p++)
+         if (!need_h[p])
+            f_slot = p;
+      /* Every position needs H: f goes in the second packet, and the last
+       * one reads it as the forwarded result of that slot (R24 + slot; a
+       * step has at most three packets) */
+      if (f_slot == 4) {
+         f_slot = 0;
+         f_packet = 1;
+         f_reg = 24 + f_slot;
+      } else {
+         f_reg = 16 + f_slot;
+      }
+      num_packets = 3;
+      general = false;
+
+      for (unsigned p = 0; p < 4; p++) {
+         packets[0][p] = packets[1][p] = (struct fp_alu_instr){
+            .op = FP_ALU_OP_MAD,
+            .dst = {.index = 31},
+            .src = {src_zero(), src_one(), src_zero(), src_one()},
+         };
+         /* H = dst * Fd */
+         if (need_h[p])
+            packets[0][p] = (struct fp_alu_instr){
+               .op = FP_ALU_OP_MAD,
+               .dst =
+                  {
+                     .index = 16 + p,
+                     .write_low_sub_reg = true,
+                     .write_high_sub_reg = true,
+                  },
+               .src =
+                  {
+                     blend_value_operand(BLEND_VALUE_DST_COLOR, p),
+                     fd[p],
+                     src_zero(),
+                     {.index = 0, .datatype = FP_DATATYPE_FIXED10},
+                  },
+            };
+      }
+      /* f = min(1 * (1 - Ad), As): the second value of MIN is the third
+       * source, and 1 - x is the form of an inverted factor (the second
+       * source) */
+      struct fp_alu_src_operand inv_dst_alpha;
+      blend_factor_operand(PIPE_BLENDFACTOR_INV_DST_ALPHA, 3, &inv_dst_alpha);
+      packets[f_packet][f_slot] = (struct fp_alu_instr){
+         .op = FP_ALU_OP_MIN,
+         .dst =
+            {
+               .index = f_packet ? 20 : f_reg,
+               .write_low_sub_reg = true,
+               .write_high_sub_reg = true,
+            },
+         .src = {src_one(), inv_dst_alpha,
+                 blend_value_operand(BLEND_VALUE_SRC_ALPHA, 3), src_one()},
+      };
+   } else if (general) {
       for (unsigned p = 0; p < 4; p++) {
          /* G = src * Fs */
          packets[0][p] = (struct fp_alu_instr){
@@ -320,6 +493,62 @@ grate_fp_blend_alu(uint32_t key, unsigned row,
          blend_value_operand(BLEND_VALUE_DST_COLOR, p);
       struct fp_alu_src_operand src_term;
       struct fp_alu_instr *out = &packets[num_packets - 1][p];
+
+      if (saturate[p] || (any_saturate && general_at[p])) {
+         /* out = src * (f or Fs) + (H, dst or 0) */
+         struct fp_alu_src_operand src_value =
+            blend_value_operand(BLEND_VALUE_SRC_COLOR, p);
+         struct fp_alu_src_operand factor =
+            saturate[p] ? (struct fp_alu_src_operand){
+                             .index = f_reg,
+                             .datatype = FP_DATATYPE_FP20,
+                          }
+                        : fs[p];
+         struct fp_alu_src_operand dst_value =
+            need_h[p]                   ? (struct fp_alu_src_operand){
+                                             .index = 16 + p,
+                                             .datatype = FP_DATATYPE_FP20,
+                                          }
+            : fd[p].sub_reg_select_high ? dst_term
+                                        : src_zero();
+
+         for (unsigned i = 0; i < ARRAY_SIZE(blend_funcs); i++) {
+            if (blend_funcs[i].func != func[p])
+               continue;
+            dst_value.negate = blend_funcs[i].negate_dst_term;
+            src_value.negate = blend_funcs[i].negate_src_term;
+         }
+         *out = (struct fp_alu_instr){
+            .op = FP_ALU_OP_MAD,
+            .dst =
+               {
+                  .index = 2 + p / 2,
+                  .write_low_sub_reg = !(p & 1),
+                  .write_high_sub_reg = p & 1,
+                  .saturate = true,
+               },
+            .src = {src_value, factor, dst_value, src_one()},
+         };
+         continue;
+      }
+
+      if (func_is_minmax(func[p])) {
+         /* min(src * 1, dst): the second value is the third source, like
+          * the compiler's MIN and MAX */
+         *out = (struct fp_alu_instr){
+            .op = func[p] == PIPE_BLEND_MIN ? FP_ALU_OP_MIN : FP_ALU_OP_MAX,
+            .dst =
+               {
+                  .index = 2 + p / 2,
+                  .write_low_sub_reg = !(p & 1),
+                  .write_high_sub_reg = p & 1,
+                  .saturate = true,
+               },
+            .src = {blend_value_operand(BLEND_VALUE_SRC_COLOR, p), src_one(),
+                    dst_term, src_one()},
+         };
+         continue;
+      }
 
       if (general) {
          src_term = (struct fp_alu_src_operand){

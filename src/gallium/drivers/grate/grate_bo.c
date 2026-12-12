@@ -222,6 +222,18 @@ int grate_bo_unmap(struct grate_bo *bo)
     if (!bo->map)
         return 0;
 
+    /*
+     * Keep the CPU mapping of buffers up to 16 MiB until the buffer is
+     * freed (grate_bo_free() unmaps it), as other drivers do. Mapping and
+     * unmapping on every transfer cost a GEM_MMAP ioctl, an mmap, a page
+     * fault per page touched and a TLB flush for each texture or vertex
+     * upload, which was most of the CPU time of 2D games streaming a frame
+     * per frame (ScummVM). Bigger buffers are still unmapped, to spare the
+     * 32-bit address space.
+     */
+    if (bo->size <= 16 * 1024 * 1024)
+        return 0;
+
     grate_bo_logd(bo, "\n");
 
     if (munmap(bo->map, bo->size))

@@ -482,9 +482,10 @@ grate_draw_dual(struct pipe_context *pcontext,
    struct grate_fragment_shader_state *fshader = context->fshader;
 
    for (unsigned i = 0; i < context->dual_plan.num_passes; i++) {
+      struct grate_fp_output output = context->dual_plan.pass[i].output;
+      output.swap_rb = context->framebuffer.swap_rb;
       struct grate_fragment_shader_state *variant =
-         grate_fragment_dual_variant(context, fshader,
-                                     &context->dual_plan.pass[i].output);
+         grate_fragment_dual_variant(context, fshader, &output);
 
       if (!variant)
          continue;
@@ -541,9 +542,45 @@ grate_draw_vbo(struct pipe_context *pcontext,
       return;
    }
 
+   /* A program refused as it stands is drawn with the variant that has
+    * the current values of its deciding uniforms inlined. */
+   if (context->fshader->inline_nir) {
+      struct grate_fragment_shader_state *fshader = context->fshader;
+      struct grate_fragment_shader_state *variant =
+         grate_fragment_uniform_variant(context, fshader);
+
+      if (!variant)
+         return;
+      context->fshader = variant;
+      grate_draw_vbo(pcontext, info, drawid_offset, indirect, draws,
+                     num_draws);
+      context->fshader = fshader;
+      return;
+   }
+
    if (context->blend_dual && !context->dual_pass) {
       grate_draw_dual(pcontext, info, drawid_offset, indirect, draws,
                       num_draws);
+      return;
+   }
+
+   /* A target written with red and blue swapped takes the program variant
+    * that stores them swapped (the dual-source passes ask for it above). */
+   if (context->framebuffer.swap_rb != context->fshader->output.swap_rb) {
+      struct grate_fragment_shader_state *fshader = context->fshader;
+      const struct grate_fp_output output = {
+         .mode = GRATE_FP_OUTPUT_SRC0,
+         .swap_rb = context->framebuffer.swap_rb,
+      };
+      struct grate_fragment_shader_state *variant =
+         grate_fragment_dual_variant(context, fshader, &output);
+
+      if (!variant)
+         return;
+      context->fshader = variant;
+      grate_draw_vbo(pcontext, info, drawid_offset, indirect, draws,
+                     num_draws);
+      context->fshader = fshader;
       return;
    }
 
@@ -579,6 +616,7 @@ grate_draw_vbo(struct pipe_context *pcontext,
     */
    grate_init_state(context, &ptr);
    grate_emit_state(context, &ptr);
+   grate_emit_polygon_offset(context, info->mode, &ptr);
 
    uint16_t out_mask = context->vshader->output_mask;
    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_incr(REG_TGR3D_IDX_ATTR_MASK, 1));
