@@ -184,6 +184,9 @@ grate_vp_pack(uint32_t *dst, struct vp_instr *instr, bool end_of_program)
    tmp.vector_op_write_mask = vp_write_mask(instr->vec.dst.write_mask);
 
    tmp.scalar_opcode = instr->scalar.op;
+   /* One bit for both units: every instruction the compiler emits has a NOP
+    * on one of them, whose destination does not saturate. */
+   tmp.saturate_result = instr->vec.dst.saturate || instr->scalar.dst.saturate;
    switch (instr->scalar.dst.file) {
    case VP_DST_FILE_TEMP:
       tmp.scalar_rD_index = instr->scalar.dst.index;

@@ -6,6 +6,13 @@
 
 #include "grate_compiler.h"
 
+/* uniform words a refused fragment program may be specialised on */
+#define GRATE_FS_MAX_INLINE 8
+/* uniform variants kept per program; the oldest goes beyond that */
+#define GRATE_FS_MAX_UNIFORM_VARIANTS 16
+
+struct nir_shader;
+
 struct grate_shader_blob {
    uint32_t *commands;
    int num_commands;
@@ -39,13 +46,33 @@ struct grate_fragment_shader_state {
    unsigned num_alu_instrs;
    struct grate_blend_variant *variants;
    struct grate_fp_info info;
+   /* the texture units the program samples (TGSI samplers declared) */
+   uint32_t samplers_used;
 
    /* Dual-source blending: the programs of the passes, compiled from the
     * same tokens (see grate_fragment_dual_variant()). */
    struct grate_fp_output output;
    struct grate_fragment_shader_state *dual_variants;
    struct grate_fragment_shader_state *next_dual;
+
+   /* A program the compiler refused, whose branches, loop bounds or
+    * selects depend on uniforms only: its NIR, and the uniform words that
+    * are inlined into the variants compiled for their current values (see
+    * grate_fragment_uniform_variant()). In a variant, inline_values is the
+    * key and failed is set if that variant was refused too. */
+   struct nir_shader *inline_nir;
+   unsigned num_inline;
+   uint16_t inline_dw[GRATE_FS_MAX_INLINE];
+   uint32_t inline_values[GRATE_FS_MAX_INLINE];
+   bool failed;
+   unsigned num_uniform_variants;
+   struct grate_fragment_shader_state *uniform_variants;
+   struct grate_fragment_shader_state *next_uniform;
 };
+
+struct grate_fragment_shader_state *
+grate_fragment_uniform_variant(struct grate_context *context,
+                               struct grate_fragment_shader_state *shader);
 
 struct grate_context;
 

@@ -266,37 +266,49 @@ allocate_scalar(struct grate_fp_shader *fp, unsigned kind)
    int loc;
 
    if (kind == 2) {
-      /* one comparison result per bank register */
-      for (unsigned n = 0; n < ARRAY_SIZE(banks); n++) {
-         if (!fp->occupied[banks[n]]) {
-            fp->occupied[banks[n]] = fp->claimed[banks[n]] = 1;
-            return banks[n] | TEMP_FX10;
+      /* One comparison result per bank register. Prefer one whose value
+       * died before this instruction, as for the rows: chains of
+       * comparisons (bvec equality, nested conditions) need them to fit.
+       * Only the bank holds a boolean: elsewhere a comparison is a
+       * conditional write of the difference, so there is no fallback. */
+      for (unsigned pass = 0; pass < 2; pass++) {
+         for (unsigned n = 0; n < ARRAY_SIZE(banks); n++) {
+            unsigned reg = banks[n];
+            bool free_slot = pass == 0
+                                ? (fp->reusable[reg] & 1) && !fp->claimed[reg]
+                                : !fp->occupied[reg];
+            if (free_slot) {
+               fp->occupied[reg] = fp->claimed[reg] = 1;
+               return reg | TEMP_FX10;
+            }
          }
       }
-   } else {
-      bool fx10 = kind == 1;
+      goto exhausted;
+   }
 
-      if (fp->late_rows && !fp->avoid_rows) {
-         loc = fp->spilling
-                  ? allocate_in_pool(fp, spill_rows, ARRAY_SIZE(spill_rows),
-                                     fx10)
-                  : allocate_in_pool(fp, rows, ARRAY_SIZE(rows), fx10);
-         if (loc >= 0)
-            return loc;
-      }
-      const unsigned *pool = fp->spilling ? spill_regs : overflow;
-      unsigned num_regs =
-         fp->spilling ? ARRAY_SIZE(spill_regs) : ARRAY_SIZE(overflow);
+   bool fx10 = kind == 1;
+
+   if (fp->late_rows && !fp->avoid_rows) {
+      loc = fp->spilling
+               ? allocate_in_pool(fp, spill_rows, ARRAY_SIZE(spill_rows),
+                                  fx10)
+               : allocate_in_pool(fp, rows, ARRAY_SIZE(rows), fx10);
+      if (loc >= 0)
+         return loc;
+   }
+   const unsigned *pool = fp->spilling ? spill_regs : overflow;
+   unsigned num_regs =
+      fp->spilling ? ARRAY_SIZE(spill_regs) : ARRAY_SIZE(overflow);
+   loc = allocate_in_pool(fp, pool, num_regs, fx10);
+   if (loc >= 0)
+      return loc;
+   while (fp->spilling && spill_victim(fp)) {
       loc = allocate_in_pool(fp, pool, num_regs, fx10);
       if (loc >= 0)
          return loc;
-      while (fp->spilling && spill_victim(fp)) {
-         loc = allocate_in_pool(fp, pool, num_regs, fx10);
-         if (loc >= 0)
-            return loc;
-      }
    }
 
+exhausted:
    if (!fp->allocation_failed && fp->spilling)
       fprintf(stderr, "GRATE FRAG: scalar register bank exhausted\n");
    fp->allocation_failed = true;
@@ -486,9 +498,13 @@ fp_constant(struct grate_fp_shader *fp, int word, float immediate)
       fp->info.constants[i].immediate = immediate;
       fp->info.num_constants = i + 1;
    }
-   struct fp_alu_src_operand value = {.index = 32 + i};
+   struct fp_alu_src_operand value = {.index = grate_fp_constant_index(i)};
    return value;
 }
+
+/* The TGSI system value index of the facing register (gl_FrontFacing), not
+ * one TGSI declares: see grate_tgsi_to_fp() */
+#define FP_FACE_SYSVAL 0x7ffe
 
 static struct fp_alu_src_operand
 fp_tgsi_src(struct grate_fp_shader *fp, const struct tgsi_src_register *src,
@@ -524,6 +540,8 @@ fp_tgsi_src(struct grate_fp_shader *fp, const struct tgsi_src_register *src,
        * R73 is y). z and w are interpolated values, not done yet. */
       if (src->Index == fp->position_sysval && comp < 2) {
          value = (struct fp_alu_src_operand){.index = 72 + comp};
+      } else if (src->Index == FP_FACE_SYSVAL) {
+         value = (struct fp_alu_src_operand){.index = 75};
       } else {
          if (!fp->allocation_failed)
             fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: gl_FragCoord.%c\n",
@@ -696,6 +714,13 @@ emit_vALU(struct grate_fp_shader *fp, const struct tgsi_dst_register *dst,
    list_addtail(&inst->link, &fp->fp_instructions);
 }
 
+/* TEX and TXB fetch the same way; TXB adds the bias in r3 */
+static inline bool
+is_fetch(unsigned opcode)
+{
+   return opcode == TGSI_OPCODE_TEX || opcode == TGSI_OPCODE_TXB;
+}
+
 /* TEX supports a vec2 coordinate and one base-level 2D sample. The sampler
  * reads its coordinate from R0/R1. A plain varying is interpolated straight
  * into them; a coordinate computed by earlier instructions (for example the
@@ -781,7 +806,18 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
    const struct tgsi_src_register *coord = &tgsi->Src[0].Register;
    const struct tgsi_src_register *sampler = &tgsi->Src[1].Register;
    const struct tgsi_dst_register *dst = &tgsi->Dst[0].Register;
-   if (tgsi->Texture.Texture != TGSI_TEXTURE_2D) {
+   /* TXB: the bias (coord.w) goes to r3 with the coordinates, through the
+    * staging packet below (NIR builds a TXB coordinate in a temporary) */
+   const bool bias = tgsi->Instruction.Opcode == TGSI_OPCODE_TXB;
+   /* a 2D array fetch (the lowered cube maps, see grate_nir_lower_cube())
+    * takes the layer in R2 */
+   const bool layer = tgsi->Texture.Texture == TGSI_TEXTURE_2D_ARRAY;
+   if ((bias || layer) && coord->File == TGSI_FILE_INPUT) {
+      fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: TXB or array fetch of a varying\n");
+      fp->allocation_failed = true;
+      return;
+   }
+   if (tgsi->Texture.Texture != TGSI_TEXTURE_2D && !layer) {
       /* Refuse the shader like an unimplemented opcode, do not abort. */
       fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: TEX on %s (only 2D)\n",
               tgsi->Texture.Texture < TGSI_TEXTURE_COUNT
@@ -801,7 +837,7 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
    struct fp_instr *interp = CALLOC_STRUCT(fp_instr);
    bool coord_direct[2] = {false, false};
    list_inithead(&interp->link);
-   if (coord->File != TGSI_FILE_INPUT) {
+   if (coord->File != TGSI_FILE_INPUT && !bias && !layer) {
       retarget_coord_producer(fp, coord, coord_direct);
       if (coord_direct[0] && coord_direct[1]) {
          /* the producer wrote both coordinates into the row itself */
@@ -824,6 +860,24 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
          stage->slots[slot++] =
             fp_alu_sMOV(row, fp_tgsi_src(fp, coord, i, NULL));
       }
+      if (layer) {
+         struct fp_alu_dst_operand r2 = {
+            .index = 2,
+            .write_low_sub_reg = true,
+            .write_high_sub_reg = true,
+         };
+         stage->slots[slot++] =
+            fp_alu_sMOV(r2, fp_tgsi_src(fp, coord, 2, NULL));
+      }
+      if (bias) {
+         struct fp_alu_dst_operand r3 = {
+            .index = 3,
+            .write_low_sub_reg = true,
+            .write_high_sub_reg = true,
+         };
+         stage->slots[slot++] =
+            fp_alu_sMOV(r3, fp_tgsi_src(fp, coord, 3, NULL));
+      }
       interp->alu_sched.address = list_length(&fp->alu_instructions);
       interp->alu_sched.num_instructions = 1;
       list_addtail(&stage->link, &fp->alu_instructions);
@@ -845,7 +899,8 @@ emit_TEX(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
 
    struct fp_instr *sample = CALLOC_STRUCT(fp_instr);
    list_inithead(&sample->link);
-   sample->tex = (1 << 10) | (1 << 5) | sampler->Index;
+   sample->tex = (bias ? 1 << 12 : 0) | (1 << 10) | (1 << 5) | sampler->Index;
+   sample->tex_layer = layer;
    if (dst->File == TGSI_FILE_TEMPORARY && fp->texture_rows) {
       list_addtail(&sample->link, &fp->fp_instructions);
       return;
@@ -1492,6 +1547,7 @@ emit_tgsi_instr(struct grate_fp_shader *fp, const struct tgsi_full_instruction *
 
    switch (inst->Instruction.Opcode) {
    case TGSI_OPCODE_TEX:
+   case TGSI_OPCODE_TXB:
       emit_TEX(fp, inst);
       break;
    case TGSI_OPCODE_KILL_IF:
@@ -1800,6 +1856,16 @@ emit_direct_varying_product(struct grate_fp_shader *fp,
    return true;
 }
 
+/* How many inputs that are not varyings (gl_FragCoord, gl_FrontFacing) come
+ * before input `index`: the varyings are numbered without them. The inputs
+ * are declared in order. */
+static unsigned
+input_shift(const struct grate_fp_shader *fp, unsigned index)
+{
+   return (fp->position_input >= 0 && index > (unsigned)fp->position_input) +
+          (fp->face_input >= 0 && index > (unsigned)fp->face_input);
+}
+
 static void
 emit_tgsi_declaration(struct grate_fp_shader *fp, const struct tgsi_full_declaration *decl)
 {
@@ -1815,14 +1881,16 @@ emit_tgsi_declaration(struct grate_fp_shader *fp, const struct tgsi_full_declara
           * position registers, see grate_tgsi_to_fp() */
          fp->position_input = decl->Range.First;
          fp->position_sysval = 0;
-      } else if (fp->position_input >= 0 &&
-                 decl->Range.First > (unsigned)fp->position_input) {
-         struct tgsi_full_declaration shifted = *decl;
-         shifted.Range.First--;
-         shifted.Range.Last--;
-         emit_tgsi_input(fp, &shifted);
+      } else if (decl->Declaration.Semantic &&
+                 decl->Semantic.Name == TGSI_SEMANTIC_FACE) {
+         /* gl_FrontFacing is not a varying either, see grate_tgsi_to_fp() */
+         fp->face_input = decl->Range.First;
       } else {
-         emit_tgsi_input(fp, decl);
+         struct tgsi_full_declaration shifted = *decl;
+         const unsigned shift = input_shift(fp, decl->Range.First);
+         shifted.Range.First -= shift;
+         shifted.Range.Last -= shift;
+         emit_tgsi_input(fp, &shifted);
       }
       break;
    case TGSI_FILE_SYSTEM_VALUE:
@@ -1852,7 +1920,14 @@ find_immediate(struct grate_fp_shader *fp, float value, unsigned *comp)
       }
    }
 
-   assert(fp->num_immediates < GRATE_FP_MAX_IMMEDIATES);
+   if (fp->num_immediates == GRATE_FP_MAX_IMMEDIATES) {
+      if (!fp->allocation_failed)
+         fprintf(stderr, "GRATE FRAG: more than %u immediates\n",
+                 GRATE_FP_MAX_IMMEDIATES);
+      fp->allocation_failed = true;
+      *comp = 0;
+      return 0;
+   }
    unsigned index = fp->num_immediates++;
    for (unsigned c = 0; c < 4; c++)
       fp->immediates[index][c] = c == 0 ? value : 0.0f;
@@ -2101,7 +2176,7 @@ eliminate_dead_code(struct tgsi_full_instruction *code, unsigned count)
          if (dst->File != TGSI_FILE_TEMPORARY)
             continue;
          /* A fetch always writes all four channels */
-         if (inst->Instruction.Opcode != TGSI_OPCODE_TEX)
+         if (!is_fetch(inst->Instruction.Opcode))
             dst->WriteMask &= live[dst->Index];
          live[dst->Index] &= ~dst->WriteMask;
       }
@@ -2240,7 +2315,7 @@ sink_coord_producers(struct util_dynarray *instructions, unsigned count)
                      safe = false;
                }
             }
-            if (mid->Instruction.Opcode == TGSI_OPCODE_TEX &&
+            if (is_fetch(mid->Instruction.Opcode) &&
                 mid->Dst[0].Register.File != TGSI_FILE_TEMPORARY)
                safe = false;
          }
@@ -2559,6 +2634,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    fp->uses_derivatives = false;
    fp->position_sysval = -1;
    fp->position_input = -1;
+   fp->face_input = -1;
    memset(fp->input_key, 0, sizeof(fp->input_key));
    fp->avoid_rows = false;
    fp->register_pressure = false;
@@ -2583,7 +2659,15 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
          unsigned n =
             imm->Immediate.NrTokens - 1; /* number of 32-bit values: 1 to 4 */
 
-         assert(fp->num_immediates < GRATE_FP_MAX_IMMEDIATES);
+         /* the assert was all there was: a release build wrote past the
+          * array (an unrolled loop of 51 immediates crashed) */
+         if (fp->num_immediates == GRATE_FP_MAX_IMMEDIATES) {
+            if (!fp->allocation_failed)
+               fprintf(stderr, "GRATE FRAG: more than %u immediates\n",
+                       GRATE_FP_MAX_IMMEDIATES);
+            fp->allocation_failed = true;
+            break;
+         }
          for (unsigned i = 0; i < 4; ++i)
             fp->immediates[fp->num_immediates][i] =
                i < n ? imm->u[i].Float : 0.0f;
@@ -2604,9 +2688,21 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       }
    }
 
+   /* gl_FrontFacing: reads of the FACE input become reads of a temporary,
+    * filled at the start of the program (below) */
+   int face_temp = -1;
+   if (fp->face_input >= 0) {
+      if (fp->num_temporaries < GRATE_FP_MAX_TEMPS) {
+         face_temp = fp->num_temporaries++;
+      } else {
+         fprintf(stderr, "GRATE FRAG: no temporary left for gl_FrontFacing\n");
+         fp->allocation_failed = true;
+      }
+   }
+
    /* gl_FragCoord: reads of the POSITION input become reads of the position
-    * system value, and the inputs after it move down by one */
-   if (fp->position_input >= 0) {
+    * system value; the inputs after it and after FACE move down */
+   if (fp->position_input >= 0 || face_temp >= 0) {
       util_dynarray_foreach (&instructions, struct tgsi_full_instruction,
                              pos_inst) {
          for (unsigned i = 0; i < pos_inst->Instruction.NumSrcRegs; i++) {
@@ -2616,11 +2712,17 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
             if (reg->Index == fp->position_input) {
                reg->File = TGSI_FILE_SYSTEM_VALUE;
                reg->Index = 0;
-            } else if (reg->Index > fp->position_input) {
-               reg->Index--;
+            } else if (reg->Index == fp->face_input) {
+               reg->File = TGSI_FILE_TEMPORARY;
+               reg->Index = face_temp;
+            } else {
+               reg->Index -= input_shift(fp, reg->Index);
             }
          }
       }
+   }
+
+   if (fp->position_input >= 0) {
 
       /* gl_FragCoord comes from two places. x and y: the position registers
        * hold the integer pixel coordinates plus 8192 (measured: R72 is
@@ -2737,11 +2839,81 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       }
    }
 
+   /* gl_FrontFacing: ALU source register R75 tells the two windings apart
+    * (grate-facing-test; NVIDIA's compiler knows a FACE input too). FACE is
+    * R75 * scale + offset, with the scale and the offset the driver
+    * supplies, see grate_fp_driver_constant(); the compiler has no MAD. */
+   if (face_temp >= 0) {
+      struct tgsi_full_instruction face;
+      memset(&face, 0, sizeof(face));
+      face.Instruction.Type = TGSI_TOKEN_TYPE_INSTRUCTION;
+      face.Instruction.NrTokens = 1;
+      face.Instruction.Opcode = TGSI_OPCODE_MUL;
+      face.Instruction.NumDstRegs = 1;
+      face.Instruction.NumSrcRegs = 2;
+      face.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+      face.Dst[0].Register.Index = face_temp;
+      face.Dst[0].Register.WriteMask = TGSI_WRITEMASK_X; /* TGSI: FACE.x */
+      face.Src[0].Register.File = TGSI_FILE_SYSTEM_VALUE;
+      face.Src[0].Register.Index = FP_FACE_SYSVAL;
+      face.Src[1].Register.File = TGSI_FILE_CONSTANT;
+      face.Src[1].Register.Index = GRATE_FP_DRIVER_FACE_SCALE / 4;
+      face.Src[1].Register.SwizzleX = face.Src[1].Register.SwizzleY =
+         face.Src[1].Register.SwizzleZ = face.Src[1].Register.SwizzleW =
+            GRATE_FP_DRIVER_FACE_SCALE % 4;
+      struct tgsi_full_instruction offset = face;
+      offset.Instruction.Opcode = TGSI_OPCODE_ADD;
+      offset.Src[0].Register.File = TGSI_FILE_TEMPORARY;
+      offset.Src[0].Register.Index = face_temp;
+      offset.Src[1].Register.SwizzleX = offset.Src[1].Register.SwizzleY =
+         offset.Src[1].Register.SwizzleZ = offset.Src[1].Register.SwizzleW =
+            GRATE_FP_DRIVER_FACE_OFFSET % 4;
+      util_dynarray_append_typed(&instructions, struct tgsi_full_instruction,
+                                 face);
+      util_dynarray_append_typed(&instructions, struct tgsi_full_instruction,
+                                 offset);
+      struct tgsi_full_instruction *code = instructions.data;
+      unsigned count = util_dynarray_num_elements(
+         &instructions, struct tgsi_full_instruction);
+      memmove(code + 2, code, (count - 2) * sizeof(*code));
+      code[0] = face;
+      code[1] = offset;
+   }
+
    util_dynarray_foreach (&instructions, struct tgsi_full_instruction,
                           derivative) {
       fp->uses_derivatives |=
          derivative->Instruction.Opcode == TGSI_OPCODE_DDX ||
          derivative->Instruction.Opcode == TGSI_OPCODE_DDY;
+   }
+
+   /* refused already (too many immediates): the instructions may name
+    * immediates that were not stored */
+   if (fp->allocation_failed) {
+      util_dynarray_fini(&instructions);
+      return;
+   }
+
+   /* The fragment unit has no branches. An if or a loop that NIR left
+    * (a loop it could not unroll, or the ifs of the breaks of one it did)
+    * is refused here, before the allocator, which does not know them. */
+   util_dynarray_foreach (&instructions, struct tgsi_full_instruction,
+                          branch) {
+      unsigned opcode = branch->Instruction.Opcode;
+      if (!tgsi_get_opcode_info(opcode)->is_branch &&
+          opcode != TGSI_OPCODE_BGNLOOP && opcode != TGSI_OPCODE_ENDLOOP &&
+          opcode != TGSI_OPCODE_ELSE && opcode != TGSI_OPCODE_ENDIF)
+         continue;
+      fprintf(stderr, "GRATE FRAG TGSI UNIMPLEMENTED: 0x%02x %s\n", opcode,
+              tgsi_get_opcode_name(opcode));
+      if (opcode == TGSI_OPCODE_BGNLOOP)
+         /* see emit_tgsi_instr() */
+         fprintf(stderr, "GRATE FRAG: a loop whose bound is not a constant "
+                         "cannot run on the fragment unit; NVIDIA's compiler "
+                         "refuses it too (C5013), the shader is refused\n");
+      fp->allocation_failed = true;
+      util_dynarray_fini(&instructions);
+      return;
    }
 
    if (emit_direct_varying_product(
@@ -2753,8 +2925,6 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    }
 
    lower_ssg(fp, &instructions);
-   lower_sne(fp, &instructions);
-   lower_select_comparisons(&instructions);
 
    /* Fragment output values stay virtual until all shader operations have
     * consumed the sampled pixel. Early masked DW stores alias R2/R3 and
@@ -2777,6 +2947,11 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
          dst->Index = output_temps[index];
       }
    }
+   /* after the outputs became temporaries: lower_sne() reads back the
+    * result of the SEQ it emits, so it needs a temporary destination (an
+    * SNE writing gl_FragColor read an unrelated temporary instead) */
+   lower_sne(fp, &instructions);
+   lower_select_comparisons(&instructions);
    /* One colour is stored: output 0, or what a dual-source pass makes of
     * the two outputs. */
    int stored_temp = output_temps[0];
@@ -2794,13 +2969,19 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       store.Instruction.NumSrcRegs = 1;
       store.Dst[0].Register.File = TGSI_FILE_OUTPUT;
       store.Dst[0].Register.Index = 0;
-      store.Dst[0].Register.WriteMask = output->mode == GRATE_FP_OUTPUT_SRC1
-                                           ? output_masks[1]
-                                           : output_masks[0];
+      unsigned mask = output->mode == GRATE_FP_OUTPUT_SRC1 ? output_masks[1]
+                                                           : output_masks[0];
+      if (output->swap_rb)
+         mask = (mask & 0xa) | (mask & 1) << 2 | (mask & 4) >> 2;
+      store.Dst[0].Register.WriteMask = mask;
       store.Src[0].Register.File = TGSI_FILE_TEMPORARY;
       store.Src[0].Register.Index = stored_temp;
-      set_src_swizzle(&store.Src[0].Register, TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
-                      TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
+      if (output->swap_rb)
+         set_src_swizzle(&store.Src[0].Register, TGSI_SWIZZLE_Z,
+                         TGSI_SWIZZLE_Y, TGSI_SWIZZLE_X, TGSI_SWIZZLE_W);
+      else
+         set_src_swizzle(&store.Src[0].Register, TGSI_SWIZZLE_X,
+                         TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
       util_dynarray_append_typed(&instructions, struct tgsi_full_instruction,
                                  store);
    }
@@ -2822,7 +3003,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    for (int n = (int)count - 1; n >= 0; n--) {
       memcpy(live_after[n], live_after[n + 1], sizeof(*live_after));
       const struct tgsi_full_instruction *inst = &code[n];
-      if (inst->Instruction.Opcode == TGSI_OPCODE_TEX && last_fetch < 0)
+      if (is_fetch(inst->Instruction.Opcode) && last_fetch < 0)
          last_fetch = n;
       for (unsigned d = 0; d < inst->Instruction.NumDstRegs; d++) {
          const struct tgsi_dst_register *dst = &inst->Dst[d].Register;
@@ -2846,7 +3027,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    bool has_fetch = false;
    assert(clobber && clobber_after);
    for (unsigned n = 0; n < count; n++)
-      has_fetch |= code[n].Instruction.Opcode == TGSI_OPCODE_TEX;
+      has_fetch |= is_fetch(code[n].Instruction.Opcode);
    for (unsigned n = 0; n < count; n++) {
       const struct tgsi_full_instruction *inst = &code[n];
       unsigned write_mask =
@@ -2858,12 +3039,18 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
          unsigned swizzle[] = {reg->SwizzleX, reg->SwizzleY, reg->SwizzleZ,
                                reg->SwizzleW};
          for (unsigned c = 0; c < 4; c++)
-            if (inst->Instruction.Opcode == TGSI_OPCODE_TEX
+            if (is_fetch(inst->Instruction.Opcode)
                    ? c < 2
                    : (write_mask & (1 << c)))
                clobber[n] |= 1 << swizzle[c];
+         /* An interpolation overwrites more than the row of its channel:
+          * a value in R0 did not survive an instruction interpolating only
+          * .y (measured on the tablet with a cube map lookup, wrong in
+          * scattered pixels). Treat every row as overwritten. */
+         if (!is_fetch(inst->Instruction.Opcode))
+            clobber[n] |= 0xf;
       }
-      if (inst->Instruction.Opcode == TGSI_OPCODE_TEX) {
+      if (is_fetch(inst->Instruction.Opcode)) {
          clobber_after[n] |= 0xc;
          if (inst->Src[0].Register.File != TGSI_FILE_INPUT)
             clobber_after[n] |= 0x3;
@@ -2871,7 +3058,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       /* In a program with a texture fetch, a value that is alive across a
        * fetch or an interpolation has to be in a row. */
       if (has_fetch &&
-          (inst->Instruction.Opcode == TGSI_OPCODE_TEX || reads_input(inst)))
+          (is_fetch(inst->Instruction.Opcode) || reads_input(inst)))
          row_limit = n;
    }
    for (unsigned n = 0; n < count; n++) {
@@ -2890,7 +3077,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       fp->late_rows =
          (int)n > last_fetch || ((int)n == last_fetch && single_input);
       fp->texture_rows =
-         (int)n == last_fetch && inst->Instruction.Opcode == TGSI_OPCODE_TEX;
+         (int)n == last_fetch && is_fetch(inst->Instruction.Opcode);
       memset(fp->claimed, 0, sizeof(fp->claimed));
       memset(fp->reusable, 0, sizeof(fp->reusable));
       memcpy(fp->temp_dst, fp->temp_src, sizeof(fp->temp_dst));
@@ -2953,7 +3140,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
             if (!(dst->WriteMask & (1 << c)))
                continue;
             unsigned kind = predicate                                     ? 2
-                            : inst->Instruction.Opcode == TGSI_OPCODE_TEX ? 1
+                            : is_fetch(inst->Instruction.Opcode)          ? 1
                                                                           : 0;
             if (inst->Instruction.Opcode == TGSI_OPCODE_MOV ||
                 inst->Instruction.Opcode == TGSI_OPCODE_CMP) {
@@ -3009,7 +3196,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
             for (unsigned src = 0; src < inst->Instruction.NumSrcRegs; src++)
                simple &= inst->Src[src].Register.File != TGSI_FILE_INPUT;
             if (simple) {
-               for (unsigned reg = 0; reg < 16; reg++) {
+               for (unsigned reg = 0; reg < 72; reg = reg == 15 ? 64 : reg + 1) {
                   unsigned needed = 0;
                   for (unsigned t = 0; t < fp->num_temporaries; t++)
                      for (unsigned k = 0; k < 4; k++) {
@@ -3042,9 +3229,13 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
                         operand->SwizzleZ, operand->SwizzleW};
                      /* a fetch has read its coordinate before any result
                       * lane is written */
-                     for (unsigned lane = c + 1;
+                     /* a comparison result (R64-R71) that the instruction
+                      * reads is not reused by it in any lane: a comparison
+                      * that reads and writes the same one in one packet was
+                      * wrong on the tablet */
+                     for (unsigned lane = reg >= 64 ? 0 : c + 1;
                           lane < 4 &&
-                          inst->Instruction.Opcode != TGSI_OPCODE_TEX;
+                          !is_fetch(inst->Instruction.Opcode);
                           lane++) {
                         int loc = fp->temp_src[operand->Index][swizzle[lane]];
                         if ((dst->WriteMask & (1 << lane)) && loc >= 0 &&
@@ -3064,9 +3255,9 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
                         : across_fetch(
                              fp, code, clobber, clobber_after, live_after,
                              count, n, dst->Index, c, kind,
-                             inst->Instruction.Opcode == TGSI_OPCODE_TEX,
+                             is_fetch(inst->Instruction.Opcode),
                              (int)n < row_limit || sfu_result_in_row(inst) ||
-                                inst->Instruction.Opcode == TGSI_OPCODE_TEX))
+                                is_fetch(inst->Instruction.Opcode)))
                   : 31;
          }
       }

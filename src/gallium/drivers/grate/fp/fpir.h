@@ -161,6 +161,9 @@ struct fp_instr {
    bool spill_load;
    struct fp_sched mfu_sched;
    uint32_t tex;
+   /* the fetch reads an array layer, the third coordinate (R2 with the
+    * coordinates in R0/R1) */
+   bool tex_layer;
    struct fp_sched alu_sched;
    struct fp_dw_instr dw;
 };
