@@ -40,6 +40,10 @@ struct grate_vertex_state {
 void
 grate_emit_state(struct grate_context *context, uint32_t **ptrp);
 
+void
+grate_emit_polygon_offset(struct grate_context *context,
+                          enum mesa_prim prim, uint32_t **ptrp);
+
 bool
 grate_prepare_textures(struct grate_context *context);
 

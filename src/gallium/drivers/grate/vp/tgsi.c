@@ -486,6 +486,31 @@ tgsi_to_vp(struct grate_vp_shader *vp, const struct tgsi_full_instruction *inst)
                                    tgsi_src_to_vp(vp, &inst->Src[0].Register)),
                          emit_sNOP());
 
+   case TGSI_OPCODE_CEIL: {
+      /* ceil(x) = -floor(-x): a FLR of the negated operand into a temporary
+       * of its own, then a MOV of its negation, the way LRP uses one.
+       * GLSL ceil() in vertex shaders, e.g. DOSBox Staging's
+       * interpolation/sharp shader. */
+      static const enum vp_swz identity[4] = {VP_SWZ_X, VP_SWZ_Y, VP_SWZ_Z,
+                                              VP_SWZ_W};
+      if (vp->num_temps >= 62) {
+         fprintf(stderr, "GRATE VERTEX: out of temporaries for CEIL\n");
+         vp->failed = true;
+         return 0;
+      }
+      unsigned t = vp->num_temps++;
+      struct vp_src_operand x = tgsi_src_to_vp(vp, &inst->Src[0].Register);
+      x.negate = !x.negate;
+      struct vp_instr *flr =
+         emit_packed(emit_vFLR(dst_temp(t, 0xf, false), x), emit_sNOP());
+      legalize_fetches(vp, flr, &vp->instructions);
+      list_addtail(&flr->link, &vp->instructions);
+      return emit_packed(
+         emit_vMOV(tgsi_dst_to_vp(vp, &inst->Dst[0].Register, saturate),
+                   src_temp(t, identity, true, false)),
+         emit_sNOP());
+   }
+
    case TGSI_OPCODE_FRC:
       /* One vector op like FLR, operand in slot A (NVIDIA's compiler
        * compiles fract() to a FRC, decoded with ar20vp-dump.py). */

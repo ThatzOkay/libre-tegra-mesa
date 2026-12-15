@@ -5,6 +5,7 @@
 #include "util/u_memory.h"
 
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "nir/nir_to_tgsi.h"
 
 #include "tgsi/tgsi_dump.h"
@@ -114,6 +115,154 @@ grate_report_compile_error(const struct pipe_shader_state *template,
    if (template->report_compile_error)
       ((struct pipe_shader_state *)template)->error_message = strdup(message);
 }
+
+/* The fragment unit has no TRUNC or CEIL; nir_to_tgsi emits TRUNC for every
+ * float-to-int conversion and integer division when integers are lowered to
+ * floats (after its algebraic passes, so lower_ftrunc does not catch them).
+ * Rewrite them with FLR, which the fragment compiler has:
+ *
+ *    TRUNC d, x  ->  FLR t, |x|;  CMP d, x, -t, t     (x < 0 ? -t : t)
+ *    CEIL  d, x  ->  FLR t, -x;   MOV d, -t
+ *
+ * An LRP can read one varying only (one interpolation per packet), and
+ * only unswizzled (in the channels it writes): an operand that reads a
+ * second varying, or a varying with a swizzle (such as three floats packed
+ * in one varying), is copied to a temporary first.
+ */
+struct grate_fs_tgsi_transform_context {
+   struct tgsi_transform_context base;
+   unsigned next_temp;
+};
+
+/* Whether a and b read the same components in the channels of mask. */
+static bool
+same_swizzle(const struct tgsi_src_register *a,
+             const struct tgsi_src_register *b, unsigned mask)
+{
+   const unsigned sa[4] = {a->SwizzleX, a->SwizzleY, a->SwizzleZ,
+                           a->SwizzleW};
+   const unsigned sb[4] = {b->SwizzleX, b->SwizzleY, b->SwizzleZ,
+                           b->SwizzleW};
+   for (unsigned c = 0; c < 4; c++) {
+      if ((mask & (1 << c)) && sa[c] != sb[c])
+         return false;
+   }
+   return true;
+}
+
+static void
+grate_fs_tgsi_transform_instruction(struct tgsi_transform_context *ctx,
+                                    struct tgsi_full_instruction *inst)
+{
+   struct grate_fs_tgsi_transform_context *gctx =
+      (struct grate_fs_tgsi_transform_context *)ctx;
+   const unsigned opcode = inst->Instruction.Opcode;
+
+   if (opcode == TGSI_OPCODE_LRP) {
+      static const struct tgsi_src_register identity = {
+         .SwizzleX = TGSI_SWIZZLE_X,
+         .SwizzleY = TGSI_SWIZZLE_Y,
+         .SwizzleZ = TGSI_SWIZZLE_Z,
+         .SwizzleW = TGSI_SWIZZLE_W,
+      };
+      const unsigned mask = inst->Dst[0].Register.WriteMask;
+      int input = -1;
+      for (unsigned i = 0; i < 3; i++) {
+         struct tgsi_full_src_register *src = &inst->Src[i];
+         if (src->Register.File != TGSI_FILE_INPUT)
+            continue;
+         if ((input < 0 || input == src->Register.Index) &&
+             same_swizzle(&src->Register, &identity, mask)) {
+            input = src->Register.Index;
+            continue;
+         }
+         const unsigned temp = gctx->next_temp++;
+         tgsi_transform_temp_decl(ctx, temp);
+         struct tgsi_full_instruction mov = tgsi_default_full_instruction();
+         mov.Instruction.Opcode = TGSI_OPCODE_MOV;
+         mov.Instruction.NumDstRegs = 1;
+         mov.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+         mov.Dst[0].Register.Index = temp;
+         mov.Dst[0].Register.WriteMask = TGSI_WRITEMASK_XYZW;
+         mov.Instruction.NumSrcRegs = 1;
+         tgsi_transform_src_reg_xyzw(&mov.Src[0], TGSI_FILE_INPUT,
+                                     src->Register.Index);
+         ctx->emit_instruction(ctx, &mov);
+         /* keep the swizzle and the modifiers of the operand */
+         src->Register.File = TGSI_FILE_TEMPORARY;
+         src->Register.Index = temp;
+      }
+      ctx->emit_instruction(ctx, inst);
+      return;
+   }
+
+   if (opcode != TGSI_OPCODE_TRUNC && opcode != TGSI_OPCODE_CEIL) {
+      ctx->emit_instruction(ctx, inst);
+      return;
+   }
+
+   const unsigned temp = gctx->next_temp++;
+   tgsi_transform_temp_decl(ctx, temp);
+
+   struct tgsi_full_instruction flr = tgsi_default_full_instruction();
+   flr.Instruction.Opcode = TGSI_OPCODE_FLR;
+   flr.Instruction.NumDstRegs = 1;
+   flr.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+   flr.Dst[0].Register.Index = temp;
+   flr.Dst[0].Register.WriteMask = inst->Dst[0].Register.WriteMask;
+   flr.Instruction.NumSrcRegs = 1;
+   flr.Src[0] = inst->Src[0];
+   if (opcode == TGSI_OPCODE_TRUNC) {
+      flr.Src[0].Register.Absolute = 1;
+      flr.Src[0].Register.Negate = 0;
+   } else {
+      flr.Src[0].Register.Negate = !flr.Src[0].Register.Negate;
+   }
+   ctx->emit_instruction(ctx, &flr);
+
+   struct tgsi_full_instruction out = tgsi_default_full_instruction();
+   out.Instruction.NumDstRegs = 1;
+   out.Instruction.Saturate = inst->Instruction.Saturate;
+   out.Dst[0] = inst->Dst[0];
+   if (opcode == TGSI_OPCODE_TRUNC) {
+      out.Instruction.Opcode = TGSI_OPCODE_CMP;
+      out.Instruction.NumSrcRegs = 3;
+      out.Src[0] = inst->Src[0];
+      tgsi_transform_src_reg_xyzw(&out.Src[1], TGSI_FILE_TEMPORARY, temp);
+      out.Src[1].Register.Negate = 1;
+      tgsi_transform_src_reg_xyzw(&out.Src[2], TGSI_FILE_TEMPORARY, temp);
+   } else {
+      out.Instruction.Opcode = TGSI_OPCODE_MOV;
+      out.Instruction.NumSrcRegs = 1;
+      tgsi_transform_src_reg_xyzw(&out.Src[0], TGSI_FILE_TEMPORARY, temp);
+      out.Src[0].Register.Negate = 1;
+   }
+   ctx->emit_instruction(ctx, &out);
+}
+
+/* NULL if the shader has nothing to rewrite (or on allocation failure) */
+static struct tgsi_token *
+grate_fs_tgsi_transform(const struct tgsi_token *tokens_in)
+{
+   struct tgsi_shader_info info;
+   tgsi_scan_shader(tokens_in, &info);
+
+   const unsigned count = info.opcode_count[TGSI_OPCODE_TRUNC] +
+                          info.opcode_count[TGSI_OPCODE_CEIL] +
+                          info.opcode_count[TGSI_OPCODE_LRP];
+   if (!count)
+      return NULL;
+
+   struct grate_fs_tgsi_transform_context ctx = {};
+   ctx.base.transform_instruction = grate_fs_tgsi_transform_instruction;
+   ctx.next_temp = info.file_max[TGSI_FILE_TEMPORARY] + 1;
+
+   /* per rewrite: temporary declarations and up to two instructions */
+   return tgsi_transform_shader(tokens_in,
+                                tgsi_num_tokens(tokens_in) + count * 40,
+                                &ctx.base);
+}
+
 
 static void *
 grate_create_vs_state(struct pipe_context *pcontext,
@@ -455,8 +604,27 @@ grate_fragment_blend_variant(struct grate_fragment_shader_state *shader,
       return NULL;
 
    variant->key = key;
-   bool ok;
-   if (shader->info.epochs) {
+   bool ok = true;
+   if (grate_fp_blend_uses_constant(key)) {
+      /* the blend constant takes the last slots of the constant bank */
+      unsigned used = shader->info.num_constants;
+      if (shader->info.epochs) {
+         used = 0;
+         for (unsigned i = 0; i < shader->info.epochs->count; i++) {
+            const struct grate_fp_epoch *e = &shader->info.epochs->epoch[i];
+            used = MAX2(used, e->const_bank + e->num_constants);
+         }
+      }
+      if (used > GRATE_FP_BLEND_INV_CONST_SLOT) {
+         grate_loge("blend: the program uses %u constant slots, the blend "
+                    "constant needs the slots from %u\n", used,
+                    GRATE_FP_BLEND_INV_CONST_SLOT);
+         ok = false;
+      }
+   }
+   if (!ok) {
+      /* logged above */
+   } else if (shader->info.epochs) {
       ok = create_blend_epochs(shader, key, variant);
    } else {
       ok = create_blend_blob(&shader->blob, shader->num_fp_instrs,
@@ -1276,10 +1444,10 @@ epoch_note_constants(const struct fp_alu_instr_packet *packet, uint32_t *bits,
          /* with derivatives the logical constants 0, 8, 16, ... are
           * reserved: reads of r32, r40, r48 and r56 are the quad exchange,
           * not constants */
-         if (derivatives && index >= 32 && (index - 32) % 8 == 0)
+         int id = grate_fp_constant_id(index);
+         if (id < 0 || (derivatives && id % 8 == 0))
             continue;
-         if (index >= 32 && index - 32 < GRATE_FP_MAX_LOGICAL_CONSTANTS)
-            bits[(index - 32) / 32] |= 1u << ((index - 32) % 32);
+         bits[id / 32] |= 1u << (id % 32);
       }
    }
 }
@@ -1538,9 +1706,9 @@ split_into_epochs(struct grate_fp_shader *fp, enum drm_tegra_soc_id soc_id,
          for (unsigned slot = 0; slot < 4; slot++) {
             for (unsigned i = 0; i < 4; i++) {
                struct fp_alu_src_operand *src = &packet->slots[slot].src[i];
-               unsigned id = src->index - 32;
+               int id = grate_fp_constant_id(src->index);
 
-               if (src->index < 32 || id >= GRATE_FP_MAX_LOGICAL_CONSTANTS)
+               if (id < 0)
                   continue;
                /* a read of the quad exchange, not a constant */
                if (fp->uses_derivatives && id % 8 == 0)
@@ -1963,6 +2131,78 @@ grate_compile_fs(struct grate_context *context,
    return true;
 }
 
+/*
+ * Cube maps are fetched as a 2D array of their six faces. The texture unit
+ * takes the layer in the third coordinate, but does not pick the face of a
+ * direction (the descriptor's CUBEMAP bit only maps the coordinates from
+ * [-1, 1], measured on the tablet), so the program does: the major axis
+ * gives the face and the divisor, and the GL cube map table the face's s
+ * and t.
+ */
+static bool
+grate_nir_lower_cube_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || tex->is_array)
+      return false;
+   const int index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (index < 0)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *dir = tex->src[index].src.ssa;
+   nir_def *x = nir_channel(b, dir, 0);
+   nir_def *y = nir_channel(b, dir, 1);
+   nir_def *z = nir_channel(b, dir, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_fge(b, ay, az); /* when not x */
+   nir_def *pos_x = nir_fge_imm(b, x, 0.0);
+   nir_def *pos_y = nir_fge_imm(b, y, 0.0);
+   nir_def *pos_z = nir_fge_imm(b, z, 0.0);
+
+   /*  face  sc   tc   ma
+    *  +x    -z   -y   x
+    *  -x    +z   -y   x
+    *  +y    +x   +z   y
+    *  -y    +x   -z   y
+    *  +z    +x   -y   z
+    *  -z    -x   -y   z
+    */
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+   nir_def *sc =
+      nir_bcsel(b, is_x, nir_bcsel(b, pos_x, nir_fneg(b, z), z),
+                nir_bcsel(b, is_y, x, nir_bcsel(b, pos_z, x, nir_fneg(b, x))));
+   nir_def *tc =
+      nir_bcsel(b, is_x, nir_fneg(b, y),
+                nir_bcsel(b, is_y, nir_bcsel(b, pos_y, z, nir_fneg(b, z)),
+                          nir_fneg(b, y)));
+   nir_def *face = nir_bcsel(
+      b, is_x, nir_bcsel(b, pos_x, nir_imm_float(b, 0), nir_imm_float(b, 1)),
+      nir_bcsel(b, is_y,
+                nir_bcsel(b, pos_y, nir_imm_float(b, 2), nir_imm_float(b, 3)),
+                nir_bcsel(b, pos_z, nir_imm_float(b, 4), nir_imm_float(b, 5))));
+   nir_def *half_rcp = nir_fmul_imm(b, nir_frcp(b, ma), 0.5);
+   nir_def *s = nir_fadd_imm(b, nir_fmul(b, sc, half_rcp), 0.5);
+   nir_def *t = nir_fadd_imm(b, nir_fmul(b, tc, half_rcp), 0.5);
+
+   nir_src_rewrite(&tex->src[index].src, nir_vec3(b, s, t, face));
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   tex->coord_components = 3;
+   tex->array_is_lowered_cube = true;
+   return true;
+}
+
+static bool
+grate_nir_lower_cube(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, grate_nir_lower_cube_instr,
+                                       nir_metadata_control_flow, NULL);
+}
+
 static void *
 grate_create_fs_state(struct pipe_context *pcontext,
                       const struct pipe_shader_state *template)
@@ -1984,6 +2224,7 @@ grate_create_fs_state(struct pipe_context *pcontext,
        * compiler does the division in the interpolation unit instead. */
       nir_lower_tex_options lower_txp = {.lower_txp = ~0u};
       nir_lower_tex(template->ir.nir, &lower_txp);
+      grate_nir_lower_cube(template->ir.nir);
       so->base.tokens = nir_to_tgsi(template->ir.nir, pcontext->screen);
       so->base.type = PIPE_SHADER_IR_TGSI;
    }
@@ -1994,12 +2235,27 @@ grate_create_fs_state(struct pipe_context *pcontext,
       fprintf(stderr, "\n");
    }
 
+   {
+      struct tgsi_token *rewritten = grate_fs_tgsi_transform(so->base.tokens);
+      if (rewritten) {
+         if (template->type == PIPE_SHADER_IR_NIR)
+            FREE((void *)so->base.tokens);
+         so->base.tokens = rewritten;
+      }
+   }
+
+   {
+      struct tgsi_shader_info info;
+      tgsi_scan_shader(so->base.tokens, &info);
+      so->samplers_used = info.samplers_declared;
+   }
+
    if (!grate_compile_fs(context, so, &output)) {
       grate_report_compile_error(template, "the fragment program is too "
                                            "large or uses something the "
                                            "hardware compiler does not "
                                            "support");
-      if (template->type == PIPE_SHADER_IR_NIR)
+      if (so->base.tokens != template->tokens)
          FREE((void *)so->base.tokens);
       FREE(so);
       return NULL;
@@ -2010,7 +2266,8 @@ grate_create_fs_state(struct pipe_context *pcontext,
 
 /**
  * The program that stores what a dual-source pass blends (see
- * fp/blend.h), compiled on first use. NULL if it cannot be compiled.
+ * fp/blend.h), or its colour with red and blue swapped (see
+ * grate_fp_output), compiled on first use. NULL if it cannot be compiled.
  */
 struct grate_fragment_shader_state *
 grate_fragment_dual_variant(struct grate_context *context,
@@ -2031,10 +2288,12 @@ grate_fragment_dual_variant(struct grate_context *context,
 
    /* shares the tokens; the variant never frees them */
    variant->base = shader->base;
+   variant->samplers_used = shader->samplers_used;
    variant->output = *output;
    if (!grate_compile_fs(context, variant, output)) {
-      grate_loge("cannot compile the dual-source variant of the "
-                 "fragment program\n");
+      grate_loge("cannot compile the %s variant of the fragment program\n",
+                 output->mode != GRATE_FP_OUTPUT_SRC0 ? "dual-source"
+                                                      : "red/blue swapped");
       FREE(variant);
       return NULL;
    }

@@ -10,6 +10,7 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_framebuffer.h"
+#include "util/u_prim.h"
 
 #include "grate_compiler.h"
 #include "grate_bo.h"
@@ -19,6 +20,7 @@
 #include "grate_resource.h"
 #include "grate_state.h"
 #include "fp/blend.h"
+#include "pipe/p_shader_tokens.h"
 
 #include "host1x01_hardware.h"
 
@@ -41,6 +43,32 @@ grate_set_constant_buffer(struct pipe_context *pcontext, enum mesa_shader_stage 
    util_copy_constant_buffer(&context->constant_buffer[shader], buffer);
 }
 
+/*
+ * The render target formats name their channels in the opposite order to
+ * the texture formats: B8G8R8A8 memory is the R8G8B8A8 render target and
+ * the B8G8R8A8 texture. The 16-bit formats have no such twin. Their render
+ * target codes B5G6R5, B5G5R5A1 and B4G4R4A4 write the right layout but
+ * with red and blue swapped (measured, tools/deqp/fbo16.c: A4B4G4R4, the
+ * texture code of B4G4R4A4 memory, scrambled the channels), so the program
+ * stores them swapped (grate_fp_output.swap_rb).
+ */
+static unsigned
+grate_rt_format(unsigned texture_format, bool *swap_rb)
+{
+   *swap_rb = true;
+   switch (texture_format) {
+   case TGR3D_SURF_FORMAT_B5G6R5:
+      return TGR3D_SURF_FORMAT_B5G6R5;
+   case TGR3D_SURF_FORMAT_B5G5R5A1:
+      return TGR3D_SURF_FORMAT_B5G5R5A1;
+   case TGR3D_SURF_FORMAT_A4B4G4R4:
+      return TGR3D_SURF_FORMAT_B4G4R4A4;
+   default:
+      *swap_rb = false;
+      return texture_format;
+   }
+}
+
 static void
 grate_add_render_target(struct grate_context *context,
                         const struct pipe_surface *ref, unsigned int slot,
@@ -59,12 +87,20 @@ grate_add_render_target(struct grate_context *context,
    struct grate_resource *res = grate_resource(ref->texture);
    uint32_t rt_params;
 
+   /* The S8 plane that follows the depth plane in the same buffer, or the
+    * whole buffer of a stencil-only format. */
+   const bool stencil_only = stencil_plane && !res->stencil_offset;
+
    if (stencil_plane) {
-      /* The S8 plane that follows the depth plane in the same buffer. */
       rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(TGR3D_SURF_FORMAT_S8);
-      rt_params |= TGR3D_GLOBAL_SURFDESC_ARRAY_STRIDE(res->stencil_pitch);
+      rt_params |= TGR3D_GLOBAL_SURFDESC_ARRAY_STRIDE(
+         stencil_only ? res->level_pitch[ref->level] : res->stencil_pitch);
    } else {
-      rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(res->format);
+      bool swap_rb;
+      rt_params = TGR3D_GLOBAL_SURFDESC_SURF_FORMAT(
+         grate_rt_format(res->format, &swap_rb));
+      if (slot == 1)
+         context->framebuffer.swap_rb = swap_rb;
       rt_params |=
          TGR3D_GLOBAL_SURFDESC_ARRAY_STRIDE(res->level_pitch[ref->level]);
    }
@@ -73,7 +109,8 @@ grate_add_render_target(struct grate_context *context,
    context->framebuffer.rt_params[slot] = rt_params;
    context->framebuffer.rt_bos[slot] = res->bo;
    context->framebuffer.rt_offsets[slot] =
-      stencil_plane ? res->stencil_offset : res->level_offset[ref->level];
+      stencil_plane && !stencil_only ? res->stencil_offset
+                                     : res->level_offset[ref->level];
    context->framebuffer.rt_mask |= 1u << slot;
    context->framebuffer.num_rts =
       MAX2(context->framebuffer.num_rts, slot + 1);
@@ -88,6 +125,7 @@ grate_set_framebuffer_state(struct pipe_context *pcontext,
    context->framebuffer.rt_mask = 0;
    context->framebuffer.num_rts = 0;
    context->framebuffer.has_stencil = false;
+   context->framebuffer.swap_rb = false;
 
    util_copy_framebuffer_state(cso, framebuffer);
 
@@ -101,9 +139,18 @@ grate_set_framebuffer_state(struct pipe_context *pcontext,
    }
    
    if (framebuffer->zsbuf.texture) {
-      grate_add_render_target(context, &framebuffer->zsbuf, 0, false);
+      /* A stencil-only buffer (GL_STENCIL_INDEX8) is only the stencil
+       * target: bound as the depth target too, its stencil test never
+       * ran. */
+      const bool stencil_only =
+         !util_format_has_depth(
+            util_format_description(framebuffer->zsbuf.format));
 
-      if (grate_resource(framebuffer->zsbuf.texture)->stencil_offset) {
+      if (!stencil_only)
+         grate_add_render_target(context, &framebuffer->zsbuf, 0, false);
+
+      if (stencil_only ||
+          grate_resource(framebuffer->zsbuf.texture)->stencil_offset) {
          /* Windows puts colour output n > 0 at slot n + 4 to keep slot 2 for
           * stencil; we use n + 1, so a second colour buffer would share the
           * slot. OpenGL ES 2 has one colour buffer: give up stencil rather
@@ -171,16 +218,24 @@ grate_set_viewport_states(struct pipe_context *pcontext,
    context->viewport[0] = host1x_opcode_incr(REG_TGR3D_SU_VIEWPORT_X, 6);
    context->viewport[1] = u_bitcast_f2u(viewports[0].translate[0] * 16.0f);
    context->viewport[2] = u_bitcast_f2u(viewports[0].translate[1] * 16.0f);
-   context->viewport[3] = u_bitcast_f2u(viewports[0].translate[2] - zeps);
+   /* The depth range, scaled into [0, 1 - 2 * zeps] for the setup unit (the
+    * hardware depth stays below 1.0). It can be reversed (near > far) or
+    * empty (near == far); the depth unit kills outside [QR_Z_MIN, QR_Z_MAX],
+    * which are the smaller and the larger end of the range as given, rounded
+    * outwards (0 and 0xfffff for the full range). */
+   const float near = viewports[0].translate[2] - viewports[0].scale[2];
+   const float far = viewports[0].translate[2] + viewports[0].scale[2];
+   const float shrink = 1.0f - 2.0f * zeps;
+   context->viewport[3] = u_bitcast_f2u((near + far) * 0.5f * shrink);
    context->viewport[4] = u_bitcast_f2u(viewports[0].scale[0] * 16.0f);
    context->viewport[5] = u_bitcast_f2u(viewports[0].scale[1] * 16.0f);
-   context->viewport[6] = u_bitcast_f2u(viewports[0].scale[2] - zeps);
+   context->viewport[6] = u_bitcast_f2u((far - near) * 0.5f * shrink);
 
-   uint32_t depth_near = (viewports[0].translate[2] - viewports[0].scale[2]) * hw_scale;
-   uint32_t depth_far = (viewports[0].translate[2] + viewports[0].scale[2]) * hw_scale;
+   const float z_min = CLAMP(MIN2(near, far), 0.0f, 1.0f);
+   const float z_max = CLAMP(MAX2(near, far), 0.0f, 1.0f);
    context->viewport[7] = host1x_opcode_incr(REG_TGR3D_QR_Z_MIN, 2);
-   context->viewport[8] = depth_near;
-   context->viewport[9] = depth_far;
+   context->viewport[8] = (uint32_t)floorf(z_min * hw_scale);
+   context->viewport[9] = MIN2((uint32_t)ceilf(z_max * hw_scale), hw_scale);
 
    assert(viewports[0].scale[0] >= 0.0f);
    float max_x = fabs(viewports[0].translate[0]);
@@ -190,9 +245,24 @@ grate_set_viewport_states(struct pipe_context *pcontext,
    context->guardband[0] = host1x_opcode_incr(REG_TGR3D_SU_GUARDBAND_W, 3);
    context->guardband[1] = u_bitcast_f2u((3967 - max_x) / scale_x);
    context->guardband[2] = u_bitcast_f2u((3967 - max_y) / scale_y);
-   context->guardband[3] = u_bitcast_f2u(6.99);
+   /* The setup unit clips against the depth guard band: 1.0 is the near
+    * and far planes. (6.99 let primitives through that cross them, and the
+    * depth unit kills what is outside only while the depth test is on.) */
+   context->guardband[3] = u_bitcast_f2u(1.0f);
 
    context->y_invert = viewports[0].scale[1] < 0.0f;
+
+   /* The guard band lets the hardware rasterize far outside the viewport
+    * instead of clipping to it, so the pixels outside the viewport have to
+    * be cut by the scissor (see emit_scissor()). Without it, a primitive
+    * that is bigger than its viewport, such as the single oversized
+    * triangle DOSBox Staging and others draw for a letterboxed image,
+    * spills over the borders. */
+   context->viewport_minx = floorf(viewports[0].translate[0] - scale_x);
+   context->viewport_maxx = ceilf(viewports[0].translate[0] + scale_x);
+   context->viewport_miny = floorf(viewports[0].translate[1] - scale_y);
+   context->viewport_maxy = ceilf(viewports[0].translate[1] + scale_y);
+   context->has_viewport = true;
 }
 
 static void
@@ -229,7 +299,8 @@ static void
 grate_set_blend_color(struct pipe_context *pctx,
                       const struct pipe_blend_color *blend_color)
 {
-   grate_unimplemented();
+   /* Written with every draw that blends with it (emit_program). */
+   grate_context(pctx)->blend_color = *blend_color;
 }
 
 static void
@@ -431,10 +502,14 @@ grate_create_rasterizer_state(struct pipe_context *pcontext,
 
    so->draw_params = TGR3D_IDX_SET_PRIM_FLAT_VTX(!template->flatshade_first);
 
-   /* normal */
+   /* normal (FBOs). The state tracker flips front_ccw for them, since
+    * their y axis is the other way round; the hardware takes the winding
+    * on screen, which flips with it, so culling uses !front_ccw here as
+    * well (with glCullFace(GL_BACK), an FBO kept the back faces and
+    * dropped the front ones: glmark2's desktop scene drew nothing). */
    so->cull_face[0] = TGR3D_SU_PARAM_FRONT_FACE(!template->front_ccw);
    so->cull_face[0] |= TGR3D_SU_PARAM_CULL(grate_cull_face(template->cull_face,
-                                           template->front_ccw));
+                                           !template->front_ccw));
 
    /* y-inverted */
    so->cull_face[1] = TGR3D_SU_PARAM_FRONT_FACE(template->front_ccw);
@@ -475,6 +550,7 @@ grate_compare_func(enum pipe_compare_func func)
    case PIPE_FUNC_LEQUAL: return TGR3D_FUNC_LEQUAL;
    case PIPE_FUNC_GREATER: return TGR3D_FUNC_GREATER;
    case PIPE_FUNC_NOTEQUAL: return TGR3D_FUNC_NOTEQUAL;
+   case PIPE_FUNC_GEQUAL: return TGR3D_FUNC_GEQUAL;
    case PIPE_FUNC_ALWAYS: return TGR3D_FUNC_ALWAYS;
    default: UNREACHABLE("unknown pipe_compare_func");
    }
@@ -705,24 +781,40 @@ emit_render_targets(struct grate_context *context, uint32_t **ptrp)
 static void
 emit_scissor(struct grate_context *context, uint32_t **ptrp)
 {
-   struct grate_stream *stream = &context->gr3d->stream;
-   if (!context->rast->base.scissor) {
-      grate_stream_push_words(stream, ptrp, context->no_scissor, 3, 0);
-      return;
+   /* Gallium scissor coordinates already use the framebuffer's orientation;
+    * do not invert them again for a negative viewport Y scale. The
+    * viewport rectangle is in the same space. The scissor is always the
+    * framebuffer, cut to the viewport (the guard band does not clip, see
+    * grate_set_viewport_states()) and to the scissor state when enabled.
+    */
+   int width = context->framebuffer.base.width;
+   int height = context->framebuffer.base.height;
+   int minx = 0, miny = 0, maxx = width, maxy = height;
+
+   if (context->has_viewport) {
+      minx = MAX2(context->viewport_minx, 0);
+      miny = MAX2(context->viewport_miny, 0);
+      maxx = MIN2(context->viewport_maxx, width);
+      maxy = MIN2(context->viewport_maxy, height);
    }
 
-   /* Gallium scissor coordinates already use the framebuffer's orientation;
-    * do not invert them again for a negative viewport Y scale.
-    */
-   const struct pipe_scissor_state *s = &context->scissor;
-   unsigned width = context->framebuffer.base.width;
-   unsigned height = context->framebuffer.base.height;
+   if (context->rast->base.scissor) {
+      const struct pipe_scissor_state *s = &context->scissor;
+      minx = MAX2(minx, (int)s->minx);
+      miny = MAX2(miny, (int)s->miny);
+      maxx = MIN2(maxx, (int)s->maxx);
+      maxy = MIN2(maxy, (int)s->maxy);
+   }
+   maxx = MAX2(maxx, 0);
+   maxy = MAX2(maxy, 0);
+   minx = MIN2(minx, maxx);
+   miny = MIN2(miny, maxy);
+
    GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_SCISSOR_X, 2));
-   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_SCISSOR_X_MIN(MIN2(s->minx, width)) |
-                                TGR3D_SU_SCISSOR_X_MAX(MIN2(s->maxx, width)));
-   GRATE_PUSHBUF_WORD(*ptrp,
-                      TGR3D_SU_SCISSOR_Y_MIN(MIN2(s->miny, height)) |
-                         TGR3D_SU_SCISSOR_Y_MAX(MIN2(s->maxy, height)));
+   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_SCISSOR_X_MIN(minx) |
+                                TGR3D_SU_SCISSOR_X_MAX(maxx));
+   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_SCISSOR_Y_MIN(miny) |
+                                TGR3D_SU_SCISSOR_Y_MAX(maxy));
 }
 
 static void
@@ -885,6 +977,16 @@ grate_fp_driver_constant(const struct grate_context *context, int word)
       return context->viewport_z_scale;
    case GRATE_FP_DRIVER_Z_OFFSET:
       return context->viewport_z_translate;
+   /* The facing register is 2^-31 (the smallest FP20 value) on the faces
+    * of one winding and 0 on the others. Which of them are front depends
+    * on the orientation of the render target (grate-facing-test, with
+    * glFrontFace CCW and CW, into a pbuffer and an FBO): the program
+    * takes register * scale + offset, +0.5 on front faces and -0.5 on
+    * back ones. */
+   case GRATE_FP_DRIVER_FACE_SCALE:
+      return context->y_invert ? 2147483648.0f : -2147483648.0f;
+   case GRATE_FP_DRIVER_FACE_OFFSET:
+      return context->y_invert ? -0.5f : 0.5f;
    default:
       return 0.0f;
    }
@@ -1072,6 +1174,13 @@ link_src(const struct grate_vertex_shader_state *vs, uint32_t src,
 {
    if (key == GRATE_LINK_KEY_NONE)
       return src;
+   /* gl_PointCoord: the setup unit makes s and t across the point in the
+    * first two components (no vertex export has it) */
+   if (key == GRATE_LINK_KEY(TGSI_SEMANTIC_PCOORD, 0))
+      return (src & ~(TGR3D_SU_INST_EVEN_P0_POINT__MASK |
+                      TGR3D_SU_INST_EVEN_P1_POINT__MASK)) |
+             TGR3D_SU_INST_EVEN_P0_POINT(TGR3D_POINT_S) |
+             TGR3D_SU_INST_EVEN_P1_POINT(TGR3D_POINT_T);
    for (unsigned i = 0; i < GRATE_VP_MAX_EXPORTS; i++) {
       if (vs->export_key[i] == key)
          return (src & ~TGR3D_SU_INST_EVEN_VC_ROW__MASK) |
@@ -1090,16 +1199,39 @@ emit_program(struct grate_context *context, uint32_t **ptrp)
    const struct grate_shader_blob *fragment = &context->fshader->blob;
    struct grate_fp_epochs *epochs = context->fshader->info.epochs;
 
+   bool blend_constant = false;
+   const bool swap_rb = context->fshader->output.swap_rb;
    if (context->blend_key && context->framebuffer.base.nr_cbufs == 1) {
+      const uint32_t key =
+         swap_rb ? grate_fp_blend_key_swap_rb(context->blend_key)
+                 : context->blend_key;
       const struct grate_blend_variant *blended =
-         grate_fragment_blend_variant(context->fshader, context->blend_key);
+         grate_fragment_blend_variant(context->fshader, key);
       if (blended) {
          fragment = &blended->blob;
          if (blended->epochs)
             epochs = blended->epochs;
+         blend_constant = grate_fp_blend_uses_constant(key);
       }
    }
    emit_shader(stream, ptrp, fragment);
+   if (blend_constant) {
+      /* storage order B, G, R, A, see fp/blend.c (R, G, B, A when the
+       * target swaps them) */
+      static const unsigned bgra[4] = {2, 1, 0, 3}, rgba[4] = {0, 1, 2, 3};
+      const unsigned *channel = swap_rb ? rgba : bgra;
+      const float *c = context->blend_color.color;
+      GRATE_PUSHBUF_WORD(
+         *ptrp, host1x_opcode_incr(0x820 + GRATE_FP_BLEND_INV_CONST_SLOT, 4));
+      for (unsigned p = 0; p < 4; p++)
+         GRATE_PUSHBUF_WORD(
+            *ptrp, fragment_fp20(1.0f - CLAMP(c[channel[p]], 0.0f, 1.0f)));
+      GRATE_PUSHBUF_WORD(
+         *ptrp, host1x_opcode_incr(0x820 + GRATE_FP_BLEND_CONST_SLOT, 4));
+      for (unsigned p = 0; p < 4; p++)
+         GRATE_PUSHBUF_WORD(
+            *ptrp, fragment_fp20(CLAMP(c[channel[p]], 0.0f, 1.0f)));
+   }
    if (epochs && emit_epochs(context, epochs, ptrp))
       grate_loge("cannot set up the epochs of the fragment program\n");
 
@@ -1149,9 +1281,14 @@ grate_prepare_textures(struct grate_context *ctx)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->sampler_views); i++) {
       struct pipe_sampler_view *view = ctx->sampler_views[i];
-      if (!view || !ctx->samplers[i])
+      /* GL leaves textures bound to units the program does not sample (a
+       * cube map of an earlier draw, say): only the program's units count */
+      if (!view || !ctx->samplers[i] ||
+          !(ctx->fshader->samplers_used & BITFIELD_BIT(i)))
          continue;
-      if (view->target != PIPE_TEXTURE_2D || view->u.tex.first_level ||
+      if ((view->target != PIPE_TEXTURE_2D &&
+           view->target != PIPE_TEXTURE_CUBE) ||
+          view->u.tex.first_level ||
           grate_pixel_format(view->format) < 0) {
          if (!ctx->warned_sampler) {
             grate_loge("unsupported sampler view; skipping draw\n");
@@ -1173,7 +1310,9 @@ grate_prepare_textures(struct grate_context *ctx)
       if (res->pitch == pitch ||
           (res->b.height0 == 1 && res->pitch >= row_bytes))
          continue;
-      if (res->pitch < row_bytes)
+      /* the copy below is one layer: a cube map gets the sampler's pitch
+       * when it is created (grate_resource_create()) */
+      if (res->pitch < row_bytes || res->b.target == PIPE_TEXTURE_CUBE)
          return false;
       if (!res->sampler_bo)
          res->sampler_bo =
@@ -1207,9 +1346,19 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
    for (unsigned i = 0; i < 16; i++) {
       struct pipe_sampler_view *view = ctx->sampler_views[i];
       struct pipe_sampler_state *sampler = ctx->samplers[i];
-      if (!view || !sampler)
+      if (!view || !sampler || !(ctx->fshader->samplers_used & BITFIELD_BIT(i)))
          continue;
       struct grate_resource *res = grate_resource(view->texture);
+      /* The emulated Z24 formats are Z16NL (+ S8) underneath, which a
+       * texture fetch does not decode: such a texture can be a framebuffer
+       * attachment, but sampling it reads the raw codes. */
+      if (grate_format_is_emulated_z24(res->b.format)) {
+         static bool warned;
+         if (!warned)
+            fprintf(stderr, "grate: sampling a 24-bit depth texture is not "
+                            "supported, the values are wrong\n");
+         warned = true;
+      }
       bool pot_layout = util_is_power_of_two_or_zero(res->b.width0) &&
                         util_is_power_of_two_or_zero(res->b.height0);
       if (grate_debug & GRATE_DEBUG_TRACE)
@@ -1256,9 +1405,11 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
       if (sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR)
          lo |= TGR3D_TEX_TEXDESC_LO_LERP_MAG;
       bool mipmaps = sampler->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
+      /* No TRILINEAR_OPT: it blends two levels only near the switch from
+       * one to the next ("brilinear"), which GL's LINEAR_MIPMAP_* does not
+       * allow. */
       if (mipmaps && sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
-         lo |= TGR3D_TEX_TEXDESC_LO_LERP_MIP |
-               TGR3D_TEX_TEXDESC_LO_TRILINEAR_OPT(TGR3D_STATE_ENABLED);
+         lo |= TGR3D_TEX_TEXDESC_LO_LERP_MIP;
       unsigned last = MIN2(view->u.tex.last_level, res->b.last_level);
       float min_lod = CLAMP(sampler->min_lod, 0.0f, 255.0f / 16);
       float max_lod = CLAMP(MIN2(sampler->max_lod, (float)last),
@@ -1292,6 +1443,16 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
       grate_stream_push_reloc(stream, &ptr,
                               res->sampler_bo ? res->sampler_bo : res->bo,
                               res->sampler_bo ? 0 : res->level_offset[0]);
+      if (res->b.target == PIPE_TEXTURE_CUBE) {
+         /* The program fetches a cube map as a 2D array of its six faces
+          * (grate_nir_lower_cube()): the third coordinate is the layer,
+          * floored and clamped to [0, ARRAY_MAX]; the layers follow each
+          * other 1K-aligned (measured on the tablet). The
+          * CUBEMAP bit only maps the coordinates from [-1, 1], with t
+          * flipped; it does not pick the face. Within a face GL clamps. */
+         lo |= 3;
+         hi |= TGR3D_TEX_TEXDESC_HI_ARRAY_MAX(5);
+      }
       GRATE_PUSHBUF_WORD(ptr,
                          host1x_opcode_incr(REG_TGR3D_TEX_TEXDESC_LO(i), 2));
       GRATE_PUSHBUF_WORD(ptr, lo);
@@ -1303,10 +1464,17 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
             util_logbase2_ceil(res->b.width0));
          aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_LOG2_HEIGHT(
             util_logbase2_ceil(res->b.height0));
-         if (!mipmaps)
-            aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_BASE_LEVEL_ONLY(
-                      TGR3D_STATE_ENABLED) |
-                   TGR3D_TEX_TEXDESC_NPOT_AUX_LOD_MAX(1);
+         /* Without mipmaps the LOD is clamped to level 0. BASE_LEVEL_ONLY
+          * is set only for cube maps: with it, an NPOT texture is always
+          * filtered with the magnification filter (measured), even 8x
+          * minified, but without it the faces of an NPOT cube map (an
+          * array) are fetched at the wrong place. */
+         if (!mipmaps) {
+            aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_LOD_MAX(1);
+            if (res->b.target == PIPE_TEXTURE_CUBE)
+               aux |= TGR3D_TEX_TEXDESC_NPOT_AUX_BASE_LEVEL_ONLY(
+                  TGR3D_STATE_ENABLED);
+         }
          GRATE_PUSHBUF_WORD(
             ptr, host1x_opcode_incr(REG_TGR3D_TEX_TEXDESC_NPOT_AUX(i), 1));
          GRATE_PUSHBUF_WORD(ptr, aux);
@@ -1315,10 +1483,75 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
    *ptrp = ptr;
 }
 
+/* SU_LINE_WIDTH_2 is half the width of a line, in pixels (the draw setup
+ * writes 0.5 for one-pixel lines). */
+static void
+emit_line_width(struct grate_context *context, uint32_t **ptrp)
+{
+   float width = MAX2(context->rast->base.line_width, 1.0f);
+
+   GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_LINE_WIDTH_2, 1));
+   GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(width * 0.5f));
+}
+
+/* Polygon offset, as NVIDIA's driver writes it: SU_ZFACTOR is the slope
+ * factor as a float, SU_ZBIAS the constant term as a 22-bit signed integer
+ * in 1/16 of a Z16 step. One unit is one Z16 step; for Z16NL (the emulated
+ * Z24 formats), whose steps are up to 64 of those sixteenths near z = 0, it
+ * is 128 of them, the scale NVIDIA's driver uses for one of its depth
+ * formats (16 is too little there, measured). */
+void
+grate_emit_polygon_offset(struct grate_context *context,
+                          enum mesa_prim prim, uint32_t **ptrp)
+{
+   const struct pipe_rasterizer_state *r = &context->rast->base;
+   const struct pipe_framebuffer_state *fb = &context->framebuffer.base;
+   enum mesa_prim reduced = u_reduced_prim(prim);
+   bool on = reduced == MESA_PRIM_TRIANGLES ? r->offset_tri
+             : reduced == MESA_PRIM_LINES   ? r->offset_line
+                                            : r->offset_point;
+   float units = on ? r->offset_units : 0.0f;
+   float factor = on ? r->offset_scale : 0.0f;
+   float scale = fb->zsbuf.texture &&
+                       grate_format_is_emulated_z24(fb->zsbuf.format)
+                    ? 128.0f
+                    : 16.0f;
+   int bias = (int)CLAMP(units * scale, -0x200000, 0x1fffff);
+
+   GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_ZBIAS, 2));
+   GRATE_PUSHBUF_WORD(*ptrp, TGR3D_SU_ZBIAS_VAL(bias));
+   GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(factor));
+}
+
+/* Points take their size from the vertex export of gl_PointSize (its x),
+ * or are one pixel wide when the vertex program does not write it. */
+static void
+emit_point_size(struct grate_context *context, uint32_t **ptrp)
+{
+   const uint16_t key = GRATE_LINK_KEY(TGSI_SEMANTIC_PSIZE, 0);
+   uint32_t param = 0x00000105; /* the draw setup's fixed size */
+
+   for (unsigned i = 0; i < GRATE_VP_MAX_EXPORTS; i++) {
+      if (context->vshader->export_key[i] == key) {
+         param = TGR3D_SU_POINT_PARAM_VTX_OFFS(i) |
+                 TGR3D_SU_POINT_PARAM_ATTR_COMP(TGR3D_ATTR_COMP_X) |
+                 TGR3D_SU_POINT_PARAM_POINT_SIZE_MODE(
+                    TGR3D_POINT_SIZE_MODE_PSIZE);
+         break;
+      }
+   }
+
+   GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_SU_POINT_PARAM, 2));
+   GRATE_PUSHBUF_WORD(*ptrp, param);
+   GRATE_PUSHBUF_WORD(*ptrp, u_bitcast_f2u(0.5f)); /* SU_POINT_WIDTH_2 */
+}
+
 void
 grate_emit_state(struct grate_context *context, uint32_t **ptrp)
 {
+   emit_point_size(context, ptrp);
    emit_render_targets(context, ptrp);
+   emit_line_width(context, ptrp);
    emit_viewport(context, ptrp);
    emit_guardband(context, ptrp);
    emit_scissor(context, ptrp);

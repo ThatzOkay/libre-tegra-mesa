@@ -102,7 +102,7 @@ grate_resource_transfer_map(struct pipe_context *pcontext,
       return NULL;
    }
    ptrans->stride = resource->level_pitch[level];
-   ptrans->layer_stride = ptrans->stride * resource->level_height[level];
+   ptrans->layer_stride = grate_layer_stride(resource, level);
    ret = (uint8_t *)ret + resource->level_offset[level] +
          box->z * ptrans->layer_stride + box->y * ptrans->stride +
          box->x * util_format_get_blocksize(presource->format);
@@ -148,8 +148,9 @@ grate_pixel_format(enum pipe_format format)
       return TGR3D_SURF_FORMAT_L8A8;
    case PIPE_FORMAT_B5G6R5_UNORM:
       return TGR3D_SURF_FORMAT_B5G6R5;
+   /* sampled right as B5G5R5A1, not A1B5G5R5 (tools/deqp/tex5551.c) */
    case PIPE_FORMAT_B5G5R5A1_UNORM:
-      return TGR3D_SURF_FORMAT_A1B5G5R5;
+      return TGR3D_SURF_FORMAT_B5G5R5A1;
    case PIPE_FORMAT_B4G4R4A4_UNORM:
       return TGR3D_SURF_FORMAT_A4B4G4R4;
    case PIPE_FORMAT_Z16_UNORM:
@@ -225,7 +226,9 @@ grate_screen_resource_create(struct pipe_screen *pscreen,
 
    if (template->last_level >= PIPE_MAX_TEXTURE_LEVELS ||
        (template->last_level &&
-        (template->target != PIPE_TEXTURE_2D || template->array_size > 1 ||
+        ((template->target != PIPE_TEXTURE_2D &&
+          template->target != PIPE_TEXTURE_CUBE) ||
+         (template->target == PIPE_TEXTURE_2D && template->array_size > 1) ||
          util_format_is_depth_or_stencil(template->format)))) {
       FREE(resource);
       return NULL;
@@ -283,7 +286,8 @@ grate_screen_resource_create(struct pipe_screen *pscreen,
        (template->bind & PIPE_BIND_SAMPLER_VIEW))
       resource->pitch = align(resource->pitch, 64);
 
-   if (template->target == PIPE_TEXTURE_2D &&
+   if ((template->target == PIPE_TEXTURE_2D ||
+        template->target == PIPE_TEXTURE_CUBE) &&
        (template->bind & PIPE_BIND_SAMPLER_VIEW) &&
        !(template->bind & PIPE_BIND_DEPTH_STENCIL) &&
        util_is_power_of_two_or_zero(template->width0) &&
@@ -321,6 +325,28 @@ grate_screen_resource_create(struct pipe_screen *pscreen,
                        16);
       }
       size = align(size, 1024);
+
+      if (template->target == PIPE_TEXTURE_CUBE) {
+         /* Each face has its whole chain, and the faces follow each other
+          * one 1K-aligned chain apart (measured on the tablet; with the
+          * levels of all faces together the unit reads the wrong face or
+          * level). */
+         for (unsigned level = 0; level <= template->last_level; level++)
+            resource->level_layer_stride[level] = size;
+         size *= 6;
+      }
+   } else {
+      /* the faces of a cube map (layers of an array, slices of a 3D
+       * texture) follow each other, one pitch * height apart: the stride
+       * transfers and copies use */
+      if (template->target == PIPE_TEXTURE_CUBE) {
+         /* the texture unit puts the faces of a cube map 1K apart, as
+          * with a mip chain (measured on the tablet: L8, RGBA8, POT and
+          * NPOT from 9x9 to 31x31) */
+         size = align(size, 1024);
+         resource->level_layer_stride[0] = size;
+      }
+      size *= util_num_layers(template, 0);
    }
 
    if (util_format_has_stencil(util_format_description(template->format)) &&
@@ -436,11 +462,11 @@ grate_resource_copy_region(struct pipe_context *pcontext,
 
    util_copy_box((uint8_t *)dst_map + dst->level_offset[dst_level],
                  pdst->format, dst->level_pitch[dst_level],
-                 dst->level_pitch[dst_level] * dst->level_height[dst_level],
+                 grate_layer_stride(dst, dst_level),
                  dstx, dsty, dstz, box->width, box->height, box->depth,
                  (uint8_t *)src_map + src->level_offset[src_level],
                  src->level_pitch[src_level],
-                 src->level_pitch[src_level] * src->level_height[src_level],
+                 grate_layer_stride(src, src_level),
                  box->x, box->y, box->z);
 
    grate_bo_unmap(src->bo);
@@ -590,6 +616,84 @@ grate_blit_convert_cpu(const struct pipe_blit_info *info,
       grate_bo_unmap(dst->bo);
 }
 
+/* A flipped copy on the CPU, for what the 2D engine cannot flip (other
+ * sizes and formats, a format conversion): glCopyTexImage2D from a window
+ * system framebuffer, which is upside down, is such a blit. No scaling,
+ * colour formats only, linear surfaces. Returns false when the blit does
+ * not qualify. */
+static bool
+grate_blit_flip_cpu(const struct pipe_blit_info *info,
+                    struct grate_resource *src, struct grate_resource *dst)
+{
+   const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+   const struct util_format_description *sd =
+      util_format_description(info->src.format);
+   const struct util_format_description *dd =
+      util_format_description(info->dst.format);
+
+   if (src->tiled || dst->tiled || info->scissor_enable ||
+       info->mask != util_format_get_mask(info->dst.format) ||
+       !sd || !dd || util_format_is_depth_or_stencil(info->src.format) ||
+       util_format_is_depth_or_stencil(info->dst.format) ||
+       sb->depth != 1 || db->depth != 1)
+      return false;
+
+   int w = abs(sb->width), h = abs(sb->height);
+   if (w != abs(db->width) || h != abs(db->height) || !w || !h)
+      return false;
+
+   /* the rectangle of each side, flipped boxes start at their far edge */
+   int sx = sb->width < 0 ? sb->x + sb->width : sb->x;
+   int sy = sb->height < 0 ? sb->y + sb->height : sb->y;
+   int dx = db->width < 0 ? db->x + db->width : db->x;
+   int dy = db->height < 0 ? db->y + db->height : db->y;
+   unsigned sw = u_minify(info->src.resource->width0, info->src.level);
+   unsigned sh = u_minify(info->src.resource->height0, info->src.level);
+   unsigned dw = u_minify(info->dst.resource->width0, info->dst.level);
+   unsigned dh = u_minify(info->dst.resource->height0, info->dst.level);
+   if (sx < 0 || sy < 0 || dx < 0 || dy < 0 || sx + w > (int)sw ||
+       sy + h > (int)sh || dx + w > (int)dw || dy + h > (int)dh)
+      return false;
+   bool flip_x = (sb->width < 0) != (db->width < 0);
+   bool flip_y = (sb->height < 0) != (db->height < 0);
+
+   void *src_map, *dst_map;
+   /* the mapping waits for the GPU */
+   if (grate_bo_map(src->bo, &src_map))
+      return false;
+   if (grate_bo_map(dst->bo, &dst_map)) {
+      grate_bo_unmap(src->bo);
+      return false;
+   }
+
+   const unsigned spitch = src->level_pitch[info->src.level];
+   const unsigned dpitch = dst->level_pitch[info->dst.level];
+   const uint8_t *sbase = (const uint8_t *)src_map +
+                          src->level_offset[info->src.level] +
+                          sb->z * grate_layer_stride(src, info->src.level);
+   uint8_t *dbase = (uint8_t *)dst_map + dst->level_offset[info->dst.level] +
+                    db->z * grate_layer_stride(dst, info->dst.level);
+
+   for (int y = 0; y < h; y++) {
+      const unsigned srow = sy + (flip_y ? h - 1 - y : y);
+      if (!flip_x) {
+         util_format_translate(info->dst.format, dbase, dpitch, dx, dy + y,
+                               info->src.format, sbase, spitch, sx, srow, w,
+                               1);
+         continue;
+      }
+      for (int x = 0; x < w; x++)
+         util_format_translate(info->dst.format, dbase, dpitch, dx + x,
+                               dy + y, info->src.format, sbase, spitch,
+                               sx + w - 1 - x, srow, 1, 1);
+   }
+
+   grate_bo_unmap(src->bo);
+   if (dst->bo != src->bo)
+      grate_bo_unmap(dst->bo);
+   return true;
+}
+
 static void
 grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
 {
@@ -640,8 +744,9 @@ grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
 
    if (info->src.box.width < 0 || info->src.box.height < 0 ||
        info->dst.box.width < 0 || info->dst.box.height < 0) {
-      if (!grate_blit_flip_2d(context, info, src, dst))
-         grate_unimplemented(); /* TODO: flip on the 3D engine or the CPU */
+      if (!grate_blit_flip_2d(context, info, src, dst) &&
+          !grate_blit_flip_cpu(info, src, dst))
+         grate_unimplemented(); /* TODO: flip on the 3D engine */
       return;
    }
 
@@ -948,6 +1053,82 @@ grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
       grate_loge("resource wait failed: %d\n", err);
 }
 
+/*
+ * glGenerateMipmap on the CPU: each level is the 2x2 average of the level
+ * above. Mesa's fallback (util_gen_mipmap) blits every level to the next
+ * one, and the 2D engine copy does not scale, so a level got the top-left
+ * quarter of the level above instead of its downscaled image. Formats the
+ * format helpers cannot average (compressed, integer, depth/stencil) and
+ * tiled textures return false and keep that fallback. A cube map does each
+ * face.
+ */
+static bool
+grate_generate_mipmap(struct pipe_context *pcontext, struct pipe_resource *pt,
+                      enum pipe_format format, unsigned base_level,
+                      unsigned last_level, unsigned first_layer,
+                      unsigned last_layer)
+{
+   struct grate_resource *resource = grate_resource(pt);
+   const struct util_format_description *desc =
+      util_format_description(format);
+   const unsigned cpp = util_format_get_blocksize(format);
+   void *map;
+
+   if (resource->tiled ||
+       (pt->target != PIPE_TEXTURE_2D && pt->target != PIPE_TEXTURE_CUBE) ||
+       last_layer >= util_num_layers(pt, 0) || last_level > pt->last_level ||
+       desc->block.width != 1 || desc->block.height != 1 ||
+       util_format_is_depth_or_stencil(format) ||
+       util_format_is_pure_integer(format) ||
+       cpp != util_format_get_blocksize(pt->format))
+      return false;
+
+   unsigned src_width = u_minify(pt->width0, base_level);
+   float *rows = MALLOC(src_width * 4 * sizeof(float) * 3);
+   if (!rows)
+      return false;
+
+   /* the mapping waits for the GPU */
+   if (grate_bo_map(resource->bo, &map)) {
+      FREE(rows);
+      return false;
+   }
+
+   for (unsigned layer = first_layer; layer <= last_layer; layer++)
+   for (unsigned level = base_level + 1; level <= last_level; level++) {
+      const unsigned sw = u_minify(pt->width0, level - 1);
+      const unsigned sh = u_minify(pt->height0, level - 1);
+      const unsigned dw = u_minify(pt->width0, level);
+      const unsigned dh = u_minify(pt->height0, level);
+      const uint8_t *src = (const uint8_t *)map +
+                           resource->level_offset[level - 1] +
+                           layer * grate_layer_stride(resource, level - 1);
+      uint8_t *dst = (uint8_t *)map + resource->level_offset[level] +
+                     layer * grate_layer_stride(resource, level);
+      const unsigned spitch = resource->level_pitch[level - 1];
+      const unsigned dpitch = resource->level_pitch[level];
+      float *top = rows, *bottom = rows + sw * 4, *out = rows + sw * 8;
+
+      for (unsigned y = 0; y < dh; y++) {
+         const unsigned y0 = MIN2(2 * y, sh - 1), y1 = MIN2(2 * y + 1, sh - 1);
+         util_format_unpack_rgba(format, top, src + y0 * spitch, sw);
+         util_format_unpack_rgba(format, bottom, src + y1 * spitch, sw);
+         for (unsigned x = 0; x < dw; x++) {
+            const unsigned x0 = MIN2(2 * x, sw - 1), x1 = MIN2(2 * x + 1, sw - 1);
+            for (unsigned c = 0; c < 4; c++)
+               out[x * 4 + c] = (top[x0 * 4 + c] + top[x1 * 4 + c] +
+                                 bottom[x0 * 4 + c] + bottom[x1 * 4 + c]) *
+                                0.25f;
+         }
+         util_format_pack_rgba(format, dst + y * dpitch, out, dw);
+      }
+   }
+
+   grate_bo_unmap(resource->bo);
+   FREE(rows);
+   return true;
+}
+
 void
 grate_context_resource_init(struct pipe_context *pcontext)
 {
@@ -964,6 +1145,7 @@ grate_context_resource_init(struct pipe_context *pcontext)
 
    pcontext->resource_copy_region = grate_resource_copy_region;
    pcontext->blit = grate_blit;
+   pcontext->generate_mipmap = grate_generate_mipmap;
    pcontext->clear = grate_clear;
    pcontext->clear_buffer = u_default_clear_buffer;
    pcontext->flush_resource = grate_flush_resource;

@@ -28,14 +28,42 @@ struct tgsi_full_instruction;
 /* Constants a program may use before it is split into epochs of at most
  * GRATE_FP_MAX_CONSTANTS each. */
 #define GRATE_FP_MAX_LOGICAL_CONSTANTS 192
+/* The source index of logical constant n: the bank registers R32-R63 for the
+ * first 32. The others only exist until split_into_epochs() gives them a
+ * bank slot, and are numbered past every register the ALU reads, because
+ * 32 + n would be the comparison results (R64-R71) and gl_FragCoord (R72,
+ * R73) from n = 32 on. */
+#define GRATE_FP_HIGH_CONSTANTS 256
+
+static inline unsigned
+grate_fp_constant_index(unsigned n)
+{
+   return n < 32 ? 32 + n : GRATE_FP_HIGH_CONSTANTS + n - 32;
+}
+
+/* The logical constant a source index reads, or -1 for a register. */
+static inline int
+grate_fp_constant_id(unsigned index)
+{
+   if (index >= 32 && index < 64)
+      return index - 32;
+   if (index >= GRATE_FP_HIGH_CONSTANTS &&
+       index < GRATE_FP_HIGH_CONSTANTS + GRATE_FP_MAX_LOGICAL_CONSTANTS - 32)
+      return index - GRATE_FP_HIGH_CONSTANTS + 32;
+   return -1;
+}
 
 /* Constants the driver supplies, not the application: a constant whose word is
  * GRATE_FP_DRIVER_WORD_BASE + n takes the value of driver constant n when the
  * bank is uploaded (grate_state.c). 0: the viewport's depth scale, 1: its depth
- * translate (what gl_FragCoord.z needs). */
+ * translate (what gl_FragCoord.z needs), 2 and 3: the scale and the offset
+ * that make the facing register positive on front faces and negative on back
+ * ones (gl_FrontFacing). */
 #define GRATE_FP_DRIVER_WORD_BASE 0x1c000 /* vec4 index 0x7000: a TGSI register index has 16 bits */
 #define GRATE_FP_DRIVER_Z_SCALE   (GRATE_FP_DRIVER_WORD_BASE + 0)
 #define GRATE_FP_DRIVER_Z_OFFSET  (GRATE_FP_DRIVER_WORD_BASE + 1)
+#define GRATE_FP_DRIVER_FACE_SCALE  (GRATE_FP_DRIVER_WORD_BASE + 2)
+#define GRATE_FP_DRIVER_FACE_OFFSET (GRATE_FP_DRIVER_WORD_BASE + 3)
 #define GRATE_FP_UNIFORM_COMPONENTS 256
 
 /* Vertex exports (VPE output registers, the VC rows of the setup unit's
@@ -165,7 +193,9 @@ grate_fp_max_qid(unsigned rows)
    return max_qid_for_rows[rows];
 }
 
-#define GRATE_FP_MAX_IMMEDIATES 32
+/* vec4 immediates of the TGSI program; their values are scalar constants,
+ * so a program that has more than fits the constants anyway */
+#define GRATE_FP_MAX_IMMEDIATES 64
 #define GRATE_FP_MAX_TEMPS      64
 /* Temporaries that live within one TGSI instruction (staging of varyings and
  * scratch sums) come after the declared ones. */
@@ -197,6 +227,9 @@ struct grate_fp_shader {
    /* index of the fragment input with the POSITION semantic (gl_FragCoord), -1 none; it
     * is not a varying: the inputs after it are numbered one lower */
    int position_input;
+   /* index of the fragment input with the FACE semantic (gl_FrontFacing), -1
+    * none; not a varying either: the inputs after it are numbered one lower */
+   int face_input;
    /* the link key of every fragment input (after the gl_FragCoord shift) */
    uint16_t input_key[16];
    bool register_pressure;
@@ -249,6 +282,9 @@ struct grate_fp_output {
    /* GRATE_FP_OUTPUT_SRC0_TIMES_FACTOR: the factor of the colour channels
     * and of the alpha channel */
    enum grate_fp_dual_factor factor[2];
+   /* store blue in red and red in blue: a 16-bit render target is written
+    * with red and blue swapped (see grate_rt_swaps_red_blue()) */
+   bool swap_rb;
 };
 
 void

@@ -14,6 +14,8 @@ struct grate_resource {
    unsigned int level_pitch[PIPE_MAX_TEXTURE_LEVELS];
    unsigned int level_offset[PIPE_MAX_TEXTURE_LEVELS];
    unsigned int level_height[PIPE_MAX_TEXTURE_LEVELS];
+   /* bytes between two layers (cube faces) of a level; 0: pitch * height */
+   unsigned int level_layer_stride[PIPE_MAX_TEXTURE_LEVELS];
    unsigned int tiled : 1;
    unsigned int format : 5;
    /* Z24 depth/stencil formats: the GPU has no 24-bit depth. The depth plane
@@ -34,6 +36,14 @@ static inline struct grate_resource *
 grate_resource(struct pipe_resource *resource)
 {
    return (struct grate_resource *)resource;
+}
+
+static inline unsigned
+grate_layer_stride(const struct grate_resource *resource, unsigned level)
+{
+   return resource->level_layer_stride[level]
+             ? resource->level_layer_stride[level]
+             : resource->level_pitch[level] * resource->level_height[level];
 }
 
 int

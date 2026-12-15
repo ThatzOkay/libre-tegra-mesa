@@ -39,6 +39,8 @@ struct grate_fragment_shader_state {
    unsigned num_alu_instrs;
    struct grate_blend_variant *variants;
    struct grate_fp_info info;
+   /* the texture units the program samples (TGSI samplers declared) */
+   uint32_t samplers_used;
 
    /* Dual-source blending: the programs of the passes, compiled from the
     * same tokens (see grate_fragment_dual_variant()). */
