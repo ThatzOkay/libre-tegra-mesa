@@ -150,6 +150,15 @@ int drm_tegra_channel_drain(struct drm_tegra_channel *channel)
     return 0;
 }
 
+bool drm_tegra_channel_pending_fence(struct drm_tegra_channel *channel,
+                                     struct drm_tegra_fence *fence)
+{
+    if (!channel->pending_jobs)
+        return false;
+    *fence = channel->pending;
+    return true;
+}
+
 int drm_tegra_channel_close(struct drm_tegra_channel *channel)
 {
     struct grate_classic_close_channel args;

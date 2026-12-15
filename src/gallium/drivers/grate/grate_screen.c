@@ -16,6 +16,7 @@
 #include "grate_context.h"
 #include "grate_resource.h"
 #include "grate_screen.h"
+#include "grate_prof.h"
 
 static const struct debug_named_value debug_options[] = {
    { "unimplemented", GRATE_DEBUG_UNIMPLEMENTED,
@@ -76,6 +77,9 @@ grate_screen_init_caps(struct grate_screen *screen)
    grate_trace();
 
    u_init_pipe_screen_caps(&screen->base, 1);
+
+   /* No upload throttling. */
+   caps->max_texture_upload_memory_budget = 0;
 
    /*
    // NV30 reference values, check and uncomment them
@@ -241,6 +245,9 @@ grate_screen_init_caps(struct grate_screen *screen)
    caps->mixed_framebuffer_sizes = true;
    caps->buffer_map_persistent_coherent = false; // dunno
    caps->uma = true;
+   /* glClear with a scissor goes to grate_clear (gr2d fill) instead of a gr3d
+    * quad; the copy of this line in the NV30 block above is commented out. */
+   caps->clear_scissored = true;
    caps->can_bind_const_buffer_as_vertex = false; // TODO: probably
    caps->allow_mapped_buffers_during_execution = false; // TODO: probably
    /* on the CPU: the 2D engine copy of Mesa's blit fallback does not scale
@@ -428,17 +435,31 @@ grate_screen_fence_reference(struct pipe_screen *pscreen,
                              struct pipe_fence_handle **ptr,
                              struct pipe_fence_handle *fence)
 {
-   grate_unimplemented();
+   struct grate_fence **old = (struct grate_fence **)ptr;
+
+   if (pipe_reference(*old ? &(*old)->reference : NULL,
+                      fence ? &((struct grate_fence *)fence)->reference
+                            : NULL))
+      FREE(*old);
+   *old = (struct grate_fence *)fence;
 }
 
 static bool
 grate_screen_fence_finish(struct pipe_screen *screen,
                           struct pipe_context *ctx,
-                          struct pipe_fence_handle *fence,
+                          struct pipe_fence_handle *pfence,
                           uint64_t timeout)
 {
-   grate_unimplemented();
-   return false;
+   struct grate_fence *fence = (struct grate_fence *)pfence;
+
+   /* waits are bounded like the other waits of the driver */
+   if (timeout > 1000000000UL)
+      timeout = 1000000000UL;
+   for (unsigned i = 0; i < fence->count; i++) {
+      if (drm_tegra_fence_wait(&fence->jobs[i], timeout, "fence"))
+         return false;
+   }
+   return true;
 }
 
 static const uint64_t grate_available_modifiers[] = {
@@ -536,6 +557,7 @@ grate_screen_create(int fd)
    int err;
 
    grate_debug = debug_get_option_grate_debug();
+   grate_prof_init();
    grate_trace();
 
    screen = CALLOC_STRUCT(grate_screen);

@@ -182,6 +182,7 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
     for (i = 0; i < job->num_buffers; i++) {
         struct grate_bo *bo = grate_lookup_bo(drm, job->buffers[i].mapping);
         if (bo->pending_channel && bo->pending_channel != channel) {
+            grate_bo_wait_why = "cross-channel";
             err = grate_bo_wait(bo);
             if (err)
                 return err;
@@ -209,7 +210,10 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
     if (err < 0)
         goto out_bo;
 
+    struct timespec t0, t1, t2;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     memcpy(map, job->pushbuf->start, words * 4);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     grate_bo_unmap(gather);
 
     err = grate_bo_get_handle(gather, &handle);
@@ -249,7 +253,33 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
     args.cmdbufs = (uintptr_t)&cmdbuf;
     args.relocs = (uintptr_t)relocs;
 
+    /* GRATE_DRM_DRYRUN=1 dumps the first job's words and exits before the submit: for looking at a stream that
+     * hangs the GPU without running it. */
+    if (getenv("GRATE_DRM_DRYRUN") && channel->class == 0x60) {
+        fprintf(stderr, "grate-drm: dryrun class 0x%x: %u words, %u relocs, %u syncpt incrs\n", channel->class, words,
+                job->num_buffers, job->syncpt.increments);
+        for (i = 0; i < job->num_buffers; i++)
+            fprintf(stderr, "grate-drm:   reloc %u: word %u\n", i, job->buffers[i].reloc.gather_offset_words);
+        for (i = 0; i < words; i++)
+            fprintf(stderr, "grate-drm:   %04x: %08x\n", i * 4, job->pushbuf->start[i]);
+        _exit(0);
+    }
+
     err = ioctl(drm->fd, GRATE_CLASSIC_IOCTL_SUBMIT, &args) < 0 ? -errno : 0;
+    clock_gettime(CLOCK_MONOTONIC, &t2);
+    if (getenv("GRATE_DRM_TIME")) {
+        static double cp, io;
+        static unsigned n, wsum;
+        cp += (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3;
+        io += (t2.tv_sec - t1.tv_sec) * 1e6 + (t2.tv_nsec - t1.tv_nsec) / 1e3;
+        wsum += words;
+        if (++n == 200) {
+            fprintf(stderr, "grate-time: 200 jobs, avg %u words: copy %.0f us, ioctl %.0f us\n", wsum / n, cp / n,
+                    io / n);
+            cp = io = 0;
+            n = wsum = 0;
+        }
+    }
 
     if (drm_trace_level()) {
         fprintf(stderr, "grate-drm: submit class 0x%x: %u words, %u relocs, %u syncpt incrs (syncpt %u) -> %d, fence %u\n",

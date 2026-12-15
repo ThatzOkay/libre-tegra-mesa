@@ -111,6 +111,12 @@ static int grate_device_wrap(struct grate_device **drmp, int fd, bool close)
     if (!drm)
         return -ENOMEM;
 
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&drm->stream_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+
     drm->close = close;
     drm->fd = fd;
     drm->soc_id = drm_tegra_get_soc_id();
@@ -170,6 +176,7 @@ void grate_device_close(struct grate_device *drm)
     
     util_sparse_array_finish(&drm->bo_map);
     pthread_mutex_destroy(&drm->bo_map_lock);
+    pthread_mutex_destroy(&drm->stream_lock);
 
     free(drm);
 }

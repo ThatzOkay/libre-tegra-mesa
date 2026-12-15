@@ -558,7 +558,6 @@ create_blend_epochs(const struct grate_fragment_shader_state *shader,
    }
    *copy = *epochs;
    copy->program_bo = NULL;
-   copy->constant_bo = NULL;
    copy->program_bytes =
       last->prog_offset + blended.num_commands * sizeof(uint32_t);
    copy->program = MALLOC(copy->program_bytes);
@@ -2688,7 +2687,6 @@ grate_free_fs(struct grate_fragment_shader_state *shader)
    FREE(shader->blob.commands);
    if (shader->info.epochs) {
       grate_bo_unref(shader->info.epochs->program_bo);
-      grate_bo_unref(shader->info.epochs->constant_bo);
       FREE(shader->info.epochs->program);
       FREE(shader->info.epochs);
    }
@@ -2713,7 +2711,6 @@ grate_free_fs(struct grate_fragment_shader_state *shader)
       FREE(variant->blob.commands);
       if (variant->epochs) {
          grate_bo_unref(variant->epochs->program_bo);
-         grate_bo_unref(variant->epochs->constant_bo);
          FREE(variant->epochs->program);
          FREE(variant->epochs);
       }

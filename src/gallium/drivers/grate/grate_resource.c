@@ -38,6 +38,7 @@ grate_resource_get_handle(struct pipe_screen *pscreen,
       return false;
 
    resource = grate_resource(presource);
+   grate_bo_wait_why = "export";
    if (grate_bo_wait(resource->bo))
       return false;
 
@@ -97,7 +98,15 @@ grate_resource_transfer_map(struct pipe_context *pcontext,
       return NULL;
    ptrans = &gtrans->b;
 
-   if (grate_bo_map(resource->bo, &ret)) {
+   /* The upload manager and the state tracker only write ranges the GPU has
+    * not been given, so an unsynchronized map must not wait for the last draw.
+    */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
+      grate_bo_wait_why = presource->target == PIPE_BUFFER ?
+         "xfer-map buffer" : "xfer-map texture";
+   if ((usage & PIPE_MAP_UNSYNCHRONIZED) ?
+          grate_bo_map_nosync(resource->bo, &ret) :
+          grate_bo_map(resource->bo, &ret)) {
       slab_free(&context->transfer_pool, gtrans);
       return NULL;
    }
@@ -457,7 +466,9 @@ grate_resource_copy_region(struct pipe_context *pcontext,
    }
 
    /* the mapping waits for the GPU */
-   if (grate_bo_map(src->bo, &src_map) || grate_bo_map(dst->bo, &dst_map))
+   grate_bo_wait_why = "blit-copy src";
+   if (grate_bo_map(src->bo, &src_map) ||
+       (grate_bo_wait_why = "blit-copy dst", grate_bo_map(dst->bo, &dst_map)))
       return;
 
    util_copy_box((uint8_t *)dst_map + dst->level_offset[dst_level],
@@ -591,8 +602,10 @@ grate_blit_convert_cpu(const struct pipe_blit_info *info,
       return;
    }
 
+   grate_bo_wait_why = "blit-conv src";
    if (grate_bo_map(src->bo, &src_map))
       return;
+   grate_bo_wait_why = "blit-conv dst";
    if (dst->bo != src->bo && grate_bo_map(dst->bo, &dst_map)) {
       grate_bo_unmap(src->bo);
       return;
@@ -949,8 +962,23 @@ grate_clear(struct pipe_context *pcontext, unsigned int buffers,
    uint32_t *ptr;
    int err;
    struct pipe_framebuffer_state *fb;
+   unsigned x0 = 0, y0 = 0, x1, y1;
 
    fb = &context->framebuffer.base;
+   x1 = fb->width;
+   y1 = fb->height;
+
+   /* The screen sets clear_scissored: clear only the scissor box, clipped to
+    * the framebuffer (maxx/maxy are exclusive), and do nothing for an empty
+    * box, like NVIDIA's glClear. */
+   if (scissor_state) {
+      x0 = scissor_state->minx;
+      y0 = scissor_state->miny;
+      x1 = MIN2(x1, scissor_state->maxx);
+      y1 = MIN2(y1, scissor_state->maxy);
+   }
+   if (x0 >= x1 || y0 >= y1)
+      return;
 
    err = grate_stream_begin(stream, &ptr);
    if (err < 0) {
@@ -966,8 +994,8 @@ grate_clear(struct pipe_context *pcontext, unsigned int buffers,
               grate_resource(dst->texture)->level_offset[dst->level],
               grate_resource(dst->texture)->level_pitch[dst->level],
               pack_color(dst->format, color->f),
-              util_format_get_blocksize(dst->format), 0, 0, fb->width,
-              fb->height);
+              util_format_get_blocksize(dst->format), x0, y0, x1 - x0,
+              y1 - y0);
       }
    }
 
@@ -977,7 +1005,7 @@ grate_clear(struct pipe_context *pcontext, unsigned int buffers,
           * formats, which have separate planes) */
          clear_zs(stream, &ptr, grate_resource(fb->zsbuf.texture),
                   fb->zsbuf.format, buffers & PIPE_CLEAR_DEPTHSTENCIL, depth,
-                  stencil, 0, 0, fb->width, fb->height);
+                  stencil, x0, y0, x1 - x0, y1 - y0);
       }
    }
    
@@ -1048,6 +1076,7 @@ grate_clear_depth_stencil(struct pipe_context *pipe,
 static void
 grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
 {
+   grate_bo_wait_why = "flush_resource";
    int err = grate_bo_wait(grate_resource(resource)->bo);
    if (err)
       grate_loge("resource wait failed: %d\n", err);

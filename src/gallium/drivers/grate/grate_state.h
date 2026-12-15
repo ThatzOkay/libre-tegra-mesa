@@ -44,6 +44,10 @@ void
 grate_emit_polygon_offset(struct grate_context *context,
                           enum mesa_prim prim, uint32_t **ptrp);
 
+/* How many relocations grate_emit_state() will push. */
+unsigned
+grate_emit_state_relocs(struct grate_context *context);
+
 bool
 grate_prepare_textures(struct grate_context *context);
 
