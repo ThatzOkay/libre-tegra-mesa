@@ -196,7 +196,9 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
             return -ENOTSUP;
     }
 
-    unsigned int gather_size = align(words * 4, job->page_size);
+    /* The kernel rejects a cmdbuf that ends at the end of its buffer: it
+     * wants a word to spare. */
+    unsigned int gather_size = align((words + 1) * 4, job->page_size);
     if (!channel->gather || channel->gather->size < gather_size) {
         gather = grate_bo_alloc(drm, gather_size, 0);
         if (!gather)
