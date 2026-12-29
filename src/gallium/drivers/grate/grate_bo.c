@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -201,24 +202,13 @@ wait_log_report(void)
    memset(wait_log, 0, sizeof(wait_log));
 }
 
-int
-grate_bo_wait(struct grate_bo *bo)
+/* The draws that use the BO may still sit in the open job. Another thread
+ * can be building it: the lock waits for its draw to end. */
+static int
+submit_open_job(struct grate_bo *bo, bool *flushed)
 {
-   static int logging = -1;
    struct grate_stream *batch;
-   const char *why = grate_bo_wait_why ? grate_bo_wait_why : "other";
-   unsigned long long t0 = 0, t1 = 0, t2 = 0;
-   bool flushed = false, blocked = false;
-   int ret = 0;
 
-   grate_bo_wait_why = NULL;
-   if (logging < 0)
-      logging = getenv("GRATE_BO_WAIT_LOG") != NULL;
-   if (logging)
-      t0 = wait_now_us();
-
-   /* The draws that use the BO may still sit in the open job. Another
-    * thread can be building it: the lock waits for its draw to end. */
    pthread_mutex_lock(&bo->drm->stream_lock);
    batch = bo->drm->batch_stream;
    if (bo->open_batch && batch && batch->batch_serial == bo->open_batch) {
@@ -232,15 +222,67 @@ grate_bo_wait(struct grate_bo *bo)
          pthread_mutex_unlock(&bo->drm->stream_lock);
          return err;
       }
-      flushed = true;
+      if (flushed)
+         *flushed = true;
    }
    pthread_mutex_unlock(&bo->drm->stream_lock);
+   return 0;
+}
+
+int
+grate_bo_submit(struct grate_bo *bo)
+{
+   return submit_open_job(bo, NULL);
+}
+
+/* Wait for the kernel's fences of a shared BO: a dma-buf polls writable once
+ * every job using it, of any process, has finished. */
+static int
+wait_shared(struct grate_bo *bo)
+{
+   struct pollfd pfd = { .events = POLLOUT };
+   int ret;
+
+   ret = drmPrimeHandleToFD(bo->drm->fd, bo->handle, DRM_CLOEXEC, &pfd.fd);
+   if (ret < 0)
+      return ret;
+
+   do {
+      ret = poll(&pfd, 1, 1000);
+   } while (ret < 0 && errno == EINTR);
+   close(pfd.fd);
+
+   if (ret < 0)
+      return -errno;
+   return ret ? 0 : -ETIMEDOUT;
+}
+
+int
+grate_bo_wait(struct grate_bo *bo)
+{
+   static int logging = -1;
+   const char *why = grate_bo_wait_why ? grate_bo_wait_why : "other";
+   unsigned long long t0 = 0, t1 = 0, t2 = 0;
+   bool flushed = false, blocked = false;
+   int ret = 0;
+
+   grate_bo_wait_why = NULL;
+   if (logging < 0)
+      logging = getenv("GRATE_BO_WAIT_LOG") != NULL;
+   if (logging)
+      t0 = wait_now_us();
+
+   ret = submit_open_job(bo, &flushed);
+   if (ret)
+      return ret;
    if (logging)
       t1 = wait_now_us();
    if (bo->pending_channel) {
       blocked = true;
       ret = drm_tegra_fence_wait(&bo->pending, 1000000000UL, "bo");
    }
+   if (!ret && bo->shared)
+      ret = wait_shared(bo);
 
    if (logging) {
       static unsigned long long last_report;
@@ -357,9 +399,9 @@ int grate_bo_unmap(struct grate_bo *bo)
 
 int grate_bo_export(struct grate_bo *bo, uint32_t flags)
 {
-   int wait_err = grate_bo_wait(bo);
-   if (wait_err)
-      return wait_err;
+   int submit_err = grate_bo_submit(bo);
+   if (submit_err)
+      return submit_err;
    int fd, err;
 
    /* DRM_RDWR: the importer (e.g. the compositor) needs to be able to
@@ -376,6 +418,8 @@ int grate_bo_export(struct grate_bo *bo, uint32_t flags)
       grate_bo_loge(bo, "failed err %d strerror(%s)\n", err, strerror(-err));
       return err;
    }
+
+   bo->shared = true;
 
     return fd;
 }
@@ -455,6 +499,7 @@ grate_bo_import(struct grate_device *drm, int fd)
       else
          grate_bo_ref(bo);
    }
+   bo->shared = true;
    pthread_mutex_unlock(&drm->bo_map_lock);
    
    assert(bo->drm != NULL && "post-condition");

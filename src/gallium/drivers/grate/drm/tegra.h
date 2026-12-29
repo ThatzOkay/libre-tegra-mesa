@@ -89,6 +89,10 @@ int drm_tegra_pushbuf_end(struct drm_tegra_pushbuf *pushbuf, uint32_t *ptr);
 int drm_tegra_pushbuf_wait(struct drm_tegra_pushbuf *pushbuf,
                            struct drm_tegra_syncpoint *syncpt,
                            uint32_t value);
+/* relocation flag: the GPU only reads the target. It reaches the kernel in
+ * the reloc's pad word, unmarked targets count as written. */
+#define DRM_TEGRA_RELOC_READ_ONLY (1 << 0)
+
 int drm_tegra_pushbuf_relocate(struct drm_tegra_pushbuf *pushbuf,
                                uint32_t **ptrp,
                                struct drm_tegra_mapping *target,

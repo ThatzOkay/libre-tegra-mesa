@@ -154,6 +154,11 @@ grate_stream_wait_last(struct grate_stream *stream, uint32_t **ptrp);
 int
 grate_stream_reserve(struct grate_stream *stream, unsigned relocs);
 
+/* for a buffer the GPU only reads */
+int
+grate_stream_push_read_reloc(struct grate_stream *stream, uint32_t **ptrp,
+                             struct grate_bo *bo, unsigned offset);
+
 int
 grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
                         struct grate_bo *bo, unsigned offset);

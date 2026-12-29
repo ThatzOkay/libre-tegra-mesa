@@ -236,6 +236,7 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
         relocs[i].target.handle = job->buffers[i].mapping;
         relocs[i].target.offset = job->buffers[i].reloc.target_offset;
         relocs[i].shift = job->buffers[i].reloc.shift;
+        relocs[i].pad = job->buffers[i].flags & DRM_TEGRA_RELOC_READ_ONLY;
     }
 
     memset(&cmdbuf, 0, sizeof(cmdbuf));
