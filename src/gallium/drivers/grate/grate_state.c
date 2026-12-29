@@ -729,7 +729,7 @@ emit_attribs(struct grate_context *context, uint32_t **ptrp)
       attrib |= TGR3D_IDX_ATTRIBUTE_MODE_ATTR_STRIDE(e->stride);
 
       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_IDX_ATTRIBUTE_BASE(i), 2));
-      grate_stream_push_reloc(stream, ptrp, r->bo, vb->buffer_offset + e->offset);
+      grate_stream_push_read_reloc(stream, ptrp, r->bo, vb->buffer_offset + e->offset);
       GRATE_PUSHBUF_WORD(*ptrp, attrib);
    }
 }
@@ -1151,13 +1151,13 @@ emit_epochs(struct grate_context *context, struct grate_fp_epochs *epochs,
       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
                                    REG_TGR3D_PSEQ_COMMAND_EVEN(slot++), 2));
       GRATE_PUSHBUF_WORD(*ptrp, 1 + epoch->num_constants);
-      grate_stream_push_reloc(stream, ptrp, context->const_ring_bo,
+      grate_stream_push_read_reloc(stream, ptrp, context->const_ring_bo,
                               const_offset[i]);
 
       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
                                    REG_TGR3D_PSEQ_COMMAND_EVEN(slot++), 2));
       GRATE_PUSHBUF_WORD(*ptrp, 0x10000000 | epoch->prog_words);
-      grate_stream_push_reloc(stream, ptrp, epochs->program_bo,
+      grate_stream_push_read_reloc(stream, ptrp, epochs->program_bo,
                               epoch->prog_offset);
 
       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(
@@ -1478,7 +1478,7 @@ emit_textures(struct grate_context *ctx, uint32_t **ptrp)
       }
       GRATE_PUSHBUF_WORD(ptr,
                          host1x_opcode_incr(REG_TGR3D_TEX_TEXADDR(i), 1));
-      grate_stream_push_reloc(stream, &ptr,
+      grate_stream_push_read_reloc(stream, &ptr,
                               res->sampler_bo ? res->sampler_bo : res->bo,
                               res->sampler_bo ? 0 : res->level_offset[0]);
       if (res->b.target == PIPE_TEXTURE_CUBE) {

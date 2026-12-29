@@ -38,8 +38,8 @@ grate_resource_get_handle(struct pipe_screen *pscreen,
       return false;
 
    resource = grate_resource(presource);
-   grate_bo_wait_why = "export";
-   if (grate_bo_wait(resource->bo))
+   /* the importer waits on the fence of the job, not the CPU here */
+   if (grate_bo_submit(resource->bo))
       return false;
 
    if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
@@ -560,7 +560,7 @@ grate_blit_flip_2d(struct grate_context *context,
    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_nonincr(0x02b, 1));
    grate_stream_push_reloc(&gr2d->stream, &ptr, dst->bo, doff);
    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_nonincr(0x031, 1));
-   grate_stream_push_reloc(&gr2d->stream, &ptr, src->bo, soff);
+   grate_stream_push_read_reloc(&gr2d->stream, &ptr, src->bo, soff);
    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_nonincr(0x01f, 1));
    /* 0x01f - controlmain: [29] fast rotate wait for read, [20] source colour
     * depth same, [17:16] destination 32 bits per pixel */
@@ -841,7 +841,7 @@ grate_blit(struct pipe_context *pcontext, const struct pipe_blit_info *info)
 
    GRATE_PUSHBUF_WORD(ptr, dst->level_pitch[info->dst.level]);
 
-   grate_stream_push_reloc(&gr2d->stream, &ptr, src->bo,
+   grate_stream_push_read_reloc(&gr2d->stream, &ptr, src->bo,
                            src->level_offset[info->src.level]);
 
    GRATE_PUSHBUF_WORD(ptr, src->level_pitch[info->src.level]);
@@ -1076,10 +1076,11 @@ grate_clear_depth_stencil(struct pipe_context *pipe,
 static void
 grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
 {
-   grate_bo_wait_why = "flush_resource";
-   int err = grate_bo_wait(grate_resource(resource)->bo);
+   /* Whoever reads the buffer next (compositor, display) waits on the
+    * fence the kernel puts on it at submit: do not wait for the GPU here. */
+   int err = grate_bo_submit(grate_resource(resource)->bo);
    if (err)
-      grate_loge("resource wait failed: %d\n", err);
+      grate_loge("resource submit failed: %d\n", err);
 }
 
 /*

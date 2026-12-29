@@ -255,7 +255,9 @@ grate_stream_commit(struct grate_stream *stream)
 unsigned
 grate_stream_open_relocs(const struct grate_stream *stream)
 {
-   if (!stream->batching || stream->status != GRATE_STREAM_READY)
+   /* a draw reads this while it builds, too: it must not read as empty */
+   if (!stream->batching || (stream->status != GRATE_STREAM_READY &&
+                             stream->status != GRATE_STREAM_CONSTRUCT))
       return 0;
    return stream->job->num_buffers;
 }
@@ -551,10 +553,9 @@ __grate_stream_get_channel_mapping(struct grate_stream *stream,
  * Push a memory reference to the stream.
  */
 
-int
-grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
-                        struct grate_bo *bo,
-                        unsigned offset)
+static int
+push_reloc(struct grate_stream *stream, uint32_t **ptrp,
+           struct grate_bo *bo, unsigned offset, uint32_t flags)
 {
    int ret;
    struct drm_tegra_mapping *mapping = NULL;
@@ -564,7 +565,7 @@ grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
       return ret;
 
    ret = drm_tegra_pushbuf_relocate(stream->pushbuf, ptrp, mapping, 
-                                    offset, 0, 0);
+                                    offset, 0, flags);
    if (ret < 0) {
       stream->status = GRATE_STREAM_CONSTRUCTION_FAILED;
       grate_loge("drm_tegra_pushbuf_relocate() failed %d\n", ret);
@@ -572,6 +573,20 @@ grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
    }
 
    return ret;
+}
+
+int
+grate_stream_push_reloc(struct grate_stream *stream, uint32_t **ptrp,
+                        struct grate_bo *bo, unsigned offset)
+{
+   return push_reloc(stream, ptrp, bo, offset, 0);
+}
+
+int
+grate_stream_push_read_reloc(struct grate_stream *stream, uint32_t **ptrp,
+                             struct grate_bo *bo, unsigned offset)
+{
+   return push_reloc(stream, ptrp, bo, offset, DRM_TEGRA_RELOC_READ_ONLY);
 }
 
 int grate_stream_push_sync_cond(struct grate_stream *stream, uint32_t **ptrp,

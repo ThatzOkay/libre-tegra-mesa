@@ -46,6 +46,9 @@ struct grate_bo {
     /* Serial of the open job that uses this BO and was not submitted yet,
      * 0 if none: the CPU must submit it before touching the BO. */
     uint32_t open_batch;
+    /* Imported or exported: other processes' jobs use it too, and only the
+     * kernel's fences know about those. */
+    bool shared;
 
     /* List of channel mappings where made for this BO, for cleanup */
     struct util_dynarray channel_maps;
@@ -61,6 +64,8 @@ struct grate_bo *grate_bo_ref(struct grate_bo *bo);
 void grate_bo_unref(struct grate_bo *bo);
 int grate_bo_get_handle(struct grate_bo *bo, uint32_t *handle);
 int grate_bo_wait(struct grate_bo *bo);
+/* Submit the open job if it uses the BO, without waiting for the GPU. */
+int grate_bo_submit(struct grate_bo *bo);
 /* Buffers up to this size keep their CPU mapping after grate_bo_unmap(). */
 #define GRATE_BO_KEEP_MAPPED (1024 * 1024)
 

@@ -57,6 +57,12 @@ struct drm_tegra_channel {
     struct util_dynarray pending_bos;
     unsigned int pending_jobs;
 
+    /* The last job of the previous flush and how many of pending_bos it and
+     * the jobs before it put there; 0 jobs marked when frame_bos is unset. */
+    struct drm_tegra_fence frame;
+    unsigned int frame_bos;
+    bool frame_marked;
+
     unsigned int cond_shift;
 };
 
