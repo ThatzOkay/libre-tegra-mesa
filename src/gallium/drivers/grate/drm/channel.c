@@ -147,6 +147,58 @@ int drm_tegra_channel_drain(struct drm_tegra_channel *channel)
     }
     util_dynarray_clear(&channel->pending_bos);
     channel->pending_jobs = 0;
+    channel->frame_marked = false;
+    return 0;
+}
+
+void drm_tegra_channel_mark(struct drm_tegra_channel *channel)
+{
+    if (!channel->pending_jobs)
+        return;
+
+    channel->frame = channel->pending;
+    channel->frame_bos =
+        util_dynarray_num_elements(&channel->pending_bos, struct grate_bo *);
+    channel->frame_marked = true;
+}
+
+/* Like NVIDIA's NvRmStreamFlush, which waits for the previous half of its
+ * push buffer before using it again: one flush of work may still run while
+ * the next one is built. */
+int drm_tegra_channel_throttle(struct drm_tegra_channel *channel)
+{
+    if (!channel->frame_marked)
+        return 0;
+
+    int err = drm_tegra_fence_wait(&channel->frame, 1000000000UL, "drain");
+    if (err)
+        return err;
+
+    struct grate_bo **bos = util_dynarray_begin(&channel->pending_bos);
+    unsigned int num =
+        util_dynarray_num_elements(&channel->pending_bos, struct grate_bo *);
+    unsigned int kept = 0;
+
+    for (unsigned int i = 0; i < num; i++) {
+        struct grate_bo *bo = bos[i];
+
+        /* A buffer is listed once: keep it if a newer job uses it too. Fence
+         * values count the jobs of the channel. */
+        if (i >= channel->frame_bos ||
+            (bo->pending_channel == channel &&
+             (int32_t)(bo->pending.value - channel->frame.value) > 0)) {
+            bos[kept++] = bo;
+            continue;
+        }
+
+        if (bo->pending_channel == channel)
+            bo->pending_channel = NULL;
+        grate_bo_unref(bo);
+    }
+
+    channel->pending_bos.size = kept * sizeof(struct grate_bo *);
+    channel->pending_jobs = channel->pending.value - channel->frame.value;
+    channel->frame_marked = false;
     return 0;
 }
 

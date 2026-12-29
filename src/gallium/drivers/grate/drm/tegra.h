@@ -64,6 +64,10 @@ int drm_tegra_channel_open(struct grate_device *drm,
                            enum drm_tegra_class client,
                            struct drm_tegra_channel **channelp);
 int drm_tegra_channel_drain(struct drm_tegra_channel *channel);
+/* Wait for the jobs submitted up to the last drm_tegra_channel_mark(), not
+ * for the ones after it. */
+int drm_tegra_channel_throttle(struct drm_tegra_channel *channel);
+void drm_tegra_channel_mark(struct drm_tegra_channel *channel);
 /* The fence of the last job submitted since the last drain; false when nothing is outstanding. */
 bool drm_tegra_channel_pending_fence(struct drm_tegra_channel *channel,
                                      struct drm_tegra_fence *fence);

@@ -102,16 +102,26 @@ grate_context_flush(struct pipe_context *pcontext,
    int err;
 
    /*
-    * Like NVIDIA's NvRmStreamFlush: wait for the job of the previous flush
-    * (it is what frees its buffers), submit the open job and return without
-    * waiting for it. Whoever needs the result waits on its fence, or on the
-    * buffer (grate_bo_wait).
+    * Like NVIDIA's NvRmStreamFlush: wait for the jobs of the previous frame,
+    * submit the open job and return without waiting for this frame's, so the
+    * CPU builds the next frame while the GPU draws this one. Only at the end
+    * of a frame: a frame has many other flushes, and waiting at those waits
+    * for the frame being built. Whoever needs the result waits on its fence,
+    * or on the buffer (grate_bo_wait).
     */
-   err = drm_tegra_channel_drain(context->gr3d->stream.channel);
-   if (!err)
-      err = drm_tegra_channel_drain(context->gr2d->stream.channel);
+   const bool end_of_frame = flags & PIPE_FLUSH_END_OF_FRAME;
+   err = 0;
+   if (end_of_frame) {
+      err = drm_tegra_channel_throttle(context->gr3d->stream.channel);
+      if (!err)
+         err = drm_tegra_channel_throttle(context->gr2d->stream.channel);
+   }
    if (!err)
       err = grate_stream_flush(&context->gr3d->stream, false);
+   if (!err && end_of_frame) {
+      drm_tegra_channel_mark(context->gr3d->stream.channel);
+      drm_tegra_channel_mark(context->gr2d->stream.channel);
+   }
    if (err)
       grate_loge("context flush failed: %d\n", err);
 
