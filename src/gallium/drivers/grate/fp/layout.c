@@ -265,6 +265,27 @@ lo_src(const struct lo_eval *e, const struct fp_alu_src_operand *s, int64_t q,
    return mixn(7, a);
 }
 
+/* The value lo_src() gives for reading a result back from the register that
+ * the multiply-add before an accumulating one would have written */
+static uint64_t
+lo_addend(uint64_t value, unsigned accumulate)
+{
+   uint64_t leaf = value;
+   if (accumulate == FP_ACCUMULATE_ONE_HALF)
+      leaf = value | (1ull << 63);
+   else if (accumulate != FP_ACCUMULATE_WHOLE)
+      leaf = mix(mix(value, 0x4a1f), accumulate == FP_ACCUMULATE_HIGH);
+   uint64_t a[] = {leaf,
+                   0,
+                   0,
+                   0,
+                   0,
+                   accumulate == FP_ACCUMULATE_WHOLE ? FP_DATATYPE_FP20
+                                                     : FP_DATATYPE_FIXED10,
+                   0};
+   return mixn(7, a);
+}
+
 static bool
 lo_supported_packet(struct lo_eval *e, const struct fp_alu_instr_packet *p)
 {
@@ -543,10 +564,33 @@ lo_signature(const struct grate_fp_shader *fp, bool sequential,
          uint64_t quad_pending_value = 0;
          uint64_t fv[4] = {0};
          unsigned fm[4] = {0};
+         /* a slot that accumulates is the addend of the slot before it:
+          * the value is that of the chain of multiply-adds it replaces, so
+          * work the slots out from the last one */
+         uint64_t sum[4] = {0};
+         for (int sl = 3; sl >= 1; sl--) {
+            const struct fp_alu_instr *a = &packet->slots[sl];
+            if (!a->accumulate)
+               continue;
+            uint64_t h[12];
+            unsigned n = 0;
+            h[n++] = a->op;
+            h[n++] = a->scale;
+            h[n++] = a->dst.saturate;
+            h[n++] = a->condition;
+            h[n++] = 0;
+            for (unsigned k = 0; k < 3; k++)
+               h[n++] = k == 2 && sl < 3 && packet->slots[sl + 1].accumulate
+                           ? lo_addend(sum[sl + 1],
+                                       packet->slots[sl + 1].accumulate)
+                           : lo_src(e, &a->src[k], g, round);
+            sum[sl] = mixn(n, h);
+         }
          for (unsigned sl = 0; sl < 4; sl++) {
             const struct fp_alu_instr *a = &packet->slots[sl];
             if (!a->dst.write_low_sub_reg && !a->dst.write_high_sub_reg)
                continue;
+            const bool adds = sl < 3 && packet->slots[sl + 1].accumulate;
             uint64_t h[12];
             unsigned n = 0;
             h[n++] = a->op;
@@ -555,7 +599,10 @@ lo_signature(const struct grate_fp_shader *fp, bool sequential,
             h[n++] = a->condition;
             h[n++] = 0; /* the destination format is not part of the value */
             for (unsigned k = 0; k < 3; k++)
-               h[n++] = lo_src(e, &a->src[k], g, round);
+               h[n++] = k == 2 && adds
+                           ? lo_addend(sum[sl + 1],
+                                       packet->slots[sl + 1].accumulate)
+                           : lo_src(e, &a->src[k], g, round);
             if (a->condition != FP_CONDITION_ALWAYS &&
                 lo_reg_ok(a->dst.index)) {
                if (a->dst.write_low_sub_reg)
@@ -564,7 +611,7 @@ lo_signature(const struct grate_fp_shader *fp, bool sequential,
                   h[n++] = lo_read_half(e, a->dst.index, 1, g, round, false);
             }
             uint64_t v = mixn(n, h);
-            if (lo_is_copy(a) &&
+            if (!adds && lo_is_copy(a) &&
                 (lo_reg_ok(a->src[0].index) ||
                  (a->src[0].index >= 24 && a->src[0].index <= 27)))
                v = lo_leaf(e, &a->src[0], g, round);

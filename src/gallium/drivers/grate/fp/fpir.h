@@ -49,11 +49,24 @@ struct fp_alu_src_operand {
    unsigned index;
 };
 
+/* this result, had it been written to a register, as the addend saw it */
+enum fp_accumulate {
+   FP_ACCUMULATE_NONE = 0,
+   FP_ACCUMULATE_WHOLE,      /* a whole register read as one */
+   FP_ACCUMULATE_LOW,        /* the low half of a whole register */
+   FP_ACCUMULATE_HIGH,       /* its high half */
+   FP_ACCUMULATE_ONE_HALF,   /* written to one half, read from it */
+};
+
 struct fp_alu_instr {
    enum fp_condition condition;
 
    enum fp_alu_op op;
    enum fp_scale scale;
+   /* add this slot's result into the slot before it, see l2_fuse_sums():
+    * 0 no, else one of FP_ACCUMULATE_*, which says how the multiply-add it
+    * replaces read this result and only matters to the layout check */
+   unsigned accumulate;
 
    struct fp_alu_dst_operand dst;
    struct fp_alu_src_operand src[4];
