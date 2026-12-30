@@ -28,6 +28,7 @@ struct tgsi_full_instruction;
 /* Constants a program may use before it is split into epochs of at most
  * GRATE_FP_MAX_CONSTANTS each. */
 #define GRATE_FP_MAX_LOGICAL_CONSTANTS 192
+#define GRATE_FP_LOGICAL_WORDS         (GRATE_FP_MAX_LOGICAL_CONSTANTS / 32)
 /* The source index of logical constant n: the bank registers R32-R63 for the
  * first 32. The others only exist until split_into_epochs() gives them a
  * bank slot, and are numbered past every register the ALU reads, because
@@ -242,6 +243,9 @@ struct grate_fp_shader {
    /* the value being allocated lives across an SFU op, which needs rows R0-R3
     * for its operand and result: keep it out of them */
    bool avoid_rows;
+   /* the TGSI had a MAD */
+   bool has_mad;
+
    bool allocation_failed;
    float immediates[GRATE_FP_MAX_IMMEDIATES][4];
    unsigned num_immediates;
@@ -291,6 +295,6 @@ grate_tgsi_to_vp(struct grate_vp_shader *vp, struct tgsi_parse_context *tgsi);
 
 void grate_tgsi_to_fp(struct grate_fp_shader *fp,
                       struct tgsi_parse_context *tgsi,
-                      const struct grate_fp_output *output, bool spilling);
+                      const struct grate_fp_output *output, bool spilling, bool split_mad);
 
 #endif

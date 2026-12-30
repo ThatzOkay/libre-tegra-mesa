@@ -136,6 +136,11 @@ struct l2 {
    /* an operation may only be scheduled when fewer than this many operations
     * that came before it in the program are still waiting */
    unsigned window;
+   /* a program with more constants than the bank holds is split into passes
+    * between rounds: the most constants one round may read, 0 for no limit */
+   unsigned round_constants;
+   bool deriv;
+   uint32_t round_bits[L2_MAX_STEPS][GRATE_FP_LOGICAL_WORDS];
 };
 
 static bool alu_is_plain_copy(const struct fp_alu_instr *a);
@@ -437,14 +442,11 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
          }
       }
       if (instr->tex & (1 << 10)) {
-         /* a biased fetch (bit 12) also reads the bias register, which this
-          * layout does not model: the old layout places it */
          /* An array fetch was right on the tablet with one row of
           * registers only: with two (shaders.random.texture.fragment.10)
           * the image was wrong though the evaluator found the layout equal
           * to the sequential program. */
-         if ((instr->tex & (0x10 | (1 << 12))) ||
-             (instr->tex_layer && s->rows != 1)) {
+         if ((instr->tex & 0x10) || (instr->tex_layer && s->rows != 1)) {
             ok = false;
             break;
          }
@@ -459,9 +461,12 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
           * use R0/R1. The other fetches may use R2/R3 */
          unsigned mask = 1;
          bool either = false;
+         /* A biased fetch (bit 12) reads the bias from R3 with the
+          * coordinates in R0/R1: it keeps that pair */
+         const bool bias = instr->tex & (1 << 12);
          /* An array fetch (a lowered cube map) also reads the layer, from
           * R2 with the coordinates in R0/R1: it keeps that pair. */
-         if (s->reinterp && !instr->tex_layer) {
+         if (s->reinterp && !instr->tex_layer && !bias) {
             bool again = false, all_dup = true;
             unsigned direct = 0;
             for (unsigned k = 0; k < 2; k++) {
@@ -497,7 +502,8 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
             }
          }
          op->pair_mask = mask;
-         const bool rel = (s->dyn_pair || either) && !instr->tex_layer;
+         const bool rel =
+            (s->dyn_pair || either) && !instr->tex_layer && !bias;
          const unsigned fixed = rel ? 0 : (mask == 2);
          op->tex_hi = fixed;
          for (unsigned k = 0; k < 2; k++) {
@@ -526,6 +532,18 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
                   s->defs[d].detached = false;
             }
             if (!ok || d < 0 || !tie(s, d, oi, 2, -1))
+               ok = false;
+            else
+               op->in[op->num_in++] = d;
+         }
+         if (ok && bias) {
+            int d = cur_fp20(&cur, 3);
+            if (d >= 0 && s->defs[d].detached) {
+               d = l2_new_copy(s, d, &ok);
+               if (ok)
+                  s->defs[d].detached = false;
+            }
+            if (!ok || d < 0 || !tie(s, d, oi, 3, -1))
                ok = false;
             else
                op->in[op->num_in++] = d;
@@ -1352,11 +1370,44 @@ place_unit(struct l2 *s, struct l2_op *op, unsigned step, int64_t gfirst)
    return true;
 }
 
+static void
+l2_limit_constants(struct l2 *s, const struct grate_fp_shader *fp)
+{
+   s->deriv = fp->uses_derivatives;
+   if (fp->info.num_constants > GRATE_FP_MAX_CONSTANTS)
+      s->round_constants = GRATE_FP_MAX_CONSTANTS - (s->deriv ? 4 : 0);
+}
+
+/* The constants the round of step would read with op added; false when the
+ * bank cannot hold them */
+static bool
+round_takes_constants(const struct l2 *s, const struct l2_op *op,
+                      unsigned step, uint32_t *bits)
+{
+   unsigned count = 0;
+
+   memcpy(bits, s->round_bits[step / s->rows],
+          sizeof(s->round_bits[0]));
+   for (unsigned i = 0; i < L2_SRCS; i++) {
+      int id = grate_fp_constant_id(op->alu.src[i].index);
+      /* with derivatives the reads of r32, r40, ... are the quad exchange */
+      if (id >= 0 && !(s->deriv && id % 8 == 0))
+         bits[id / 32] |= 1u << (id % 32);
+   }
+   for (unsigned i = 0; i < GRATE_FP_LOGICAL_WORDS; i++)
+      count += util_bitcount(bits[i]);
+   return count <= s->round_constants;
+}
+
 static bool
 place_alu(struct l2 *s, struct l2_op *op, unsigned step, int64_t g,
           unsigned packet, unsigned slot)
 {
+   uint32_t bits[GRATE_FP_LOGICAL_WORDS];
+
    if (!ops_ready(s, op, g, step))
+      return false;
+   if (s->round_constants && !round_takes_constants(s, op, step, bits))
       return false;
    /* the reads of a quad write need the packet two after it in the same round */
    if (op->dst_def >= 0 && s->defs[op->dst_def].quad &&
@@ -1392,6 +1443,8 @@ place_alu(struct l2 *s, struct l2_op *op, unsigned step, int64_t g,
       d->land = g + 2;
       d->last_read = g + 2;
    }
+   if (s->round_constants)
+      memcpy(s->round_bits[step / s->rows], bits, sizeof(bits));
    op->placed = true;
    op->step = step;
    op->packet = packet;
@@ -1538,6 +1591,7 @@ l2_schedule(struct l2 *s)
       }
    }
    compute_heights(s);
+   memset(s->round_bits, 0, sizeof(s->round_bits));
    if (getenv("GRATE_LAYOUT_DIAG"))
       fprintf(
          stderr,
@@ -2374,7 +2428,8 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
 {
    static struct l2 storage;
    struct l2 *s = &storage;
-   static const unsigned windows[] = {3, 5, 8, 12, 20, 40, 1000};
+   static const unsigned windows[] = {1,  2,  3,  4,  5,  6,  7,  8,  10, 12,
+                                      14, 16, 20, 24, 28, 32, 40, 56, 1000};
    struct cand {
       unsigned rows, window, steps, packets;
       bool prop, detach, reinterp, dyn_pair, nodup;
@@ -2394,6 +2449,7 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
             continue;
          memset(s, 0, sizeof(*s));
          s->rows = rows;
+         l2_limit_constants(s, fp);
          s->nodup = nodup;
          s->prop = group >= 5;
          s->detach = group >= 1;
@@ -2496,6 +2552,7 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
          continue;
       memset(s, 0, sizeof(*s));
       s->rows = cands[c].rows;
+      l2_limit_constants(s, fp);
       s->window = cands[c].window;
       s->detach = cands[c].detach;
       s->reinterp = cands[c].reinterp;

@@ -1608,6 +1608,7 @@ emit_tgsi_instr(struct grate_fp_shader *fp, const struct tgsi_full_instruction *
       break;
    }
 
+   case TGSI_OPCODE_MAD:
    case TGSI_OPCODE_CMP: {
       const struct tgsi_src_register *a = &inst->Src[0].Register;
       const struct tgsi_src_register *b = &inst->Src[1].Register;
@@ -1640,7 +1641,7 @@ emit_tgsi_instr(struct grate_fp_shader *fp, const struct tgsi_full_instruction *
          *inputs[i] = &staged;
       }
       emit_vALU(fp, &inst->Dst[0].Register, saturate, a, b, c,
-                TGSI_OPCODE_CMP);
+                inst->Instruction.Opcode);
       break;
    }
 
@@ -2036,6 +2037,58 @@ lower_ssg(struct grate_fp_shader *fp, struct util_dynarray *instructions)
          set_src_swizzle(&add.Src[k].Register, TGSI_SWIZZLE_X,
                          TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
       }
+      util_dynarray_append_typed(&out, struct tgsi_full_instruction, add);
+   }
+   util_dynarray_fini(instructions);
+   *instructions = out;
+}
+
+/* A fused MAD needs its addend in a register together with both factors,
+ * which can cost a program register rows. Note that the program has one, and
+ * with split turn each back into MUL and ADD (see grate_compile_fs()). */
+static void
+lower_mad(struct grate_fp_shader *fp, struct util_dynarray *instructions,
+          bool split)
+{
+   util_dynarray_foreach (instructions, struct tgsi_full_instruction, code)
+      fp->has_mad |= code->Instruction.Opcode == TGSI_OPCODE_MAD;
+   /* without a temporary to spare there is no second way to compile it */
+   if (fp->num_temporaries >= GRATE_FP_MAX_TEMPS)
+      fp->has_mad = false;
+   if (!split || !fp->has_mad)
+      return;
+
+   /* each product is read by the addition that follows it only: one
+    * temporary serves them all */
+   unsigned temp = fp->num_temporaries++;
+   struct util_dynarray out;
+   util_dynarray_init(&out, NULL);
+   util_dynarray_foreach (instructions, struct tgsi_full_instruction, code) {
+      struct tgsi_full_instruction inst = *code;
+      if (inst.Instruction.Opcode != TGSI_OPCODE_MAD) {
+         util_dynarray_append_typed(&out, struct tgsi_full_instruction, inst);
+         continue;
+      }
+
+      struct tgsi_full_instruction mul = inst;
+      mul.Instruction.Opcode = TGSI_OPCODE_MUL;
+      mul.Instruction.NumSrcRegs = 2;
+      mul.Instruction.Saturate = 0;
+      memset(&mul.Dst[0], 0, sizeof(mul.Dst[0]));
+      mul.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+      mul.Dst[0].Register.Index = temp;
+      mul.Dst[0].Register.WriteMask = inst.Dst[0].Register.WriteMask;
+      util_dynarray_append_typed(&out, struct tgsi_full_instruction, mul);
+
+      struct tgsi_full_instruction add = inst;
+      add.Instruction.Opcode = TGSI_OPCODE_ADD;
+      add.Instruction.NumSrcRegs = 2;
+      memset(&add.Src[0], 0, sizeof(add.Src[0]));
+      add.Src[0].Register.File = TGSI_FILE_TEMPORARY;
+      add.Src[0].Register.Index = temp;
+      set_src_swizzle(&add.Src[0].Register, TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                      TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
+      add.Src[1] = inst.Src[2];
       util_dynarray_append_typed(&out, struct tgsi_full_instruction, add);
    }
    util_dynarray_fini(instructions);
@@ -2508,6 +2561,7 @@ scalarize_for_spilling(struct util_dynarray *instructions)
       case TGSI_OPCODE_SEQ:
       case TGSI_OPCODE_CMP:
       case TGSI_OPCODE_LRP:
+      case TGSI_OPCODE_MAD:
          break;
       default:
          split = false;
@@ -2613,7 +2667,8 @@ lower_select_comparisons(struct util_dynarray *instructions)
 
 void
 grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
-                 const struct grate_fp_output *output, bool spilling)
+                 const struct grate_fp_output *output, bool spilling,
+                 bool split_mad)
 {
    list_inithead(&fp->fp_instructions);
    list_inithead(&fp->alu_instructions);
@@ -2631,6 +2686,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    fp->num_temporaries = 0;
    fp->allocation_failed = false;
    fp->spilling = spilling;
+   fp->has_mad = false;
    fp->uses_derivatives = false;
    fp->position_sysval = -1;
    fp->position_input = -1;
@@ -2925,6 +2981,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    }
 
    lower_ssg(fp, &instructions);
+   lower_mad(fp, &instructions, split_mad);
 
    /* Fragment output values stay virtual until all shader operations have
     * consumed the sampled pixel. Early masked DW stores alias R2/R3 and

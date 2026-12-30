@@ -530,6 +530,9 @@ static const nir_shader_compiler_options grate_fragment_compiler_options = {
    .no_integers = true,
    .lower_bitops = true,
    .lower_sincos = true,
+   /* a multiply and an add are one operation of the ALU: fuse them */
+   .float_mul_add32 = nir_float_muladd_support_has_fmad |
+                      nir_float_muladd_support_fuse,
 };
 
 static bool

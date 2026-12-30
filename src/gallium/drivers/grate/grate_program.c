@@ -1426,7 +1426,6 @@ emit_fp_blocks(struct util_dynarray *buf, enum drm_tegra_soc_id soc_id,
  * the epochs. The result holds the blocks and the constants of every epoch,
  * see grate_fp_epochs. The steps and instructions of fp are consumed.
  */
-#define GRATE_FP_LOGICAL_WORDS (GRATE_FP_MAX_LOGICAL_CONSTANTS / 32)
 #define GRATE_FP_MAX_EPOCH_STEPS 64
 /* the addresses of the ALU and MFU instructions of a step are six bits.
  * NVIDIA's compiler fills an epoch with exactly 64 ALU packets (addresses
@@ -1825,14 +1824,12 @@ layout_v2_enabled(void)
    return !(v2 && !strcmp(v2, "0"));
 }
 
-/**
- * Compiles the program of so->base.tokens, storing the output the mode asks
- * for, into so->blob and so->info.
- */
+/* One way of compiling the program: see grate_compile_fs() */
 static bool
-grate_compile_fs(struct grate_context *context,
-                 struct grate_fragment_shader_state *so,
-                 const struct grate_fp_output *output)
+grate_compile_fs_variant(struct grate_context *context,
+                         struct grate_fragment_shader_state *so,
+                         const struct grate_fp_output *output, bool split_mad,
+                         bool *has_mad)
 {
    enum drm_tegra_soc_id soc_id = context->drm->soc_id;
 
@@ -1841,14 +1838,15 @@ grate_compile_fs(struct grate_context *context,
    assert(ok == TGSI_PARSE_OK);
 
    struct grate_fp_shader fp;
-   grate_tgsi_to_fp(&fp, &parser, output, false);
+   grate_tgsi_to_fp(&fp, &parser, output, false, split_mad);
+   *has_mad = fp.has_mad;
    if (fp.allocation_failed && fp.register_pressure) {
       free_fragment_ir(&fp);
       tgsi_parse_free(&parser);
       ok = tgsi_parse_init(&parser, so->base.tokens);
       if (ok != TGSI_PARSE_OK)
          return false;
-      grate_tgsi_to_fp(&fp, &parser, output, true);
+      grate_tgsi_to_fp(&fp, &parser, output, true, split_mad);
    }
    tgsi_parse_free(&parser);
    if (fp.allocation_failed) {
@@ -1898,8 +1896,12 @@ grate_compile_fs(struct grate_context *context,
                  sig_why ? sig_why : "?");
    }
    bool laid_out = false;
+   /* A program with more constants than one pass holds is split into passes,
+    * which works on the old layout as long as it does not spill. One that
+    * spills cannot be split: give it to the new layout, which may remove the
+    * spills. */
    if (layout_v2_enabled() && !fp.allocation_failed &&
-       fp.info.num_constants <= GRATE_FP_MAX_CONSTANTS) {
+       (fp.info.num_constants <= GRATE_FP_MAX_CONSTANTS || has_spills)) {
       if (!have_seq)
          have_seq = grate_fp_layout_signature(&fp, true, &sig_seq, &sig_why);
       if (have_seq) {
@@ -2129,6 +2131,47 @@ grate_compile_fs(struct grate_context *context,
    free_fragment_ir(&fp);
    so->num_fp_instrs = num_fp_instrs;
    so->num_alu_instrs = num_alu_instrs;
+   return true;
+}
+
+static void
+free_compiled_fs(struct grate_fragment_shader_state *so)
+{
+   FREE(so->blob.commands);
+   if (so->info.epochs) {
+      FREE(so->info.epochs->program);
+      FREE(so->info.epochs);
+   }
+}
+
+/**
+ * Compiles the program of so->base.tokens, storing the output the mode asks
+ * for, into so->blob and so->info. Fusing a multiply and an add saves an
+ * operation but can cost register rows and with them steps, so a program
+ * with a MAD is compiled both ways and the one with fewer steps is kept.
+ */
+static bool
+grate_compile_fs(struct grate_context *context,
+                 struct grate_fragment_shader_state *so,
+                 const struct grate_fp_output *output)
+{
+   bool has_mad = false;
+   bool ok = grate_compile_fs_variant(context, so, output, false, &has_mad);
+   if (!has_mad)
+      return ok;
+
+   struct grate_fragment_shader_state split = *so;
+   if (!grate_compile_fs_variant(context, &split, output, true, &has_mad))
+      return ok;
+   if (ok && (so->num_fp_instrs < split.num_fp_instrs ||
+              (so->num_fp_instrs == split.num_fp_instrs &&
+               so->num_alu_instrs <= split.num_alu_instrs))) {
+      free_compiled_fs(&split);
+      return true;
+   }
+   if (ok)
+      free_compiled_fs(so);
+   *so = split;
    return true;
 }
 
