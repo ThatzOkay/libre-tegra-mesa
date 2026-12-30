@@ -49,6 +49,8 @@ struct grate_bo {
     /* Imported or exported: other processes' jobs use it too, and only the
      * kernel's fences know about those. */
     bool shared;
+    /* Imported: draws into it are submitted right away, see grate_draw_vbo() */
+    bool imported;
 
     /* List of channel mappings where made for this BO, for cleanup */
     struct util_dynarray channel_maps;
