@@ -93,6 +93,11 @@ struct l2_op {
    bool tex_hi;        /* a fetch of fixed pair: R2/R3 instead of R0/R1 */
    bool tex_layer;     /* an array fetch: also reads the layer, in R2 */
    bool dead;   /* folded away */
+   /* the terms of a sum go into one packet, see l2_fuse_sums(): the leader
+    * takes slot 0 and its mates the slots after it */
+   int leader; /* the leader of a mate, else -1 */
+   int mates[2];
+   unsigned num_mates;
    int step, packet, slot;
 };
 
@@ -106,6 +111,8 @@ struct l2 {
    int cls_row[L2_MAX_OPS];
    int cls_pair[L2_MAX_OPS]; /* register pair (0, 1) of a fetch's class, -1 */
    /* schedule: packets per step, and the slot operations of every packet */
+   bool sums;         /* put the terms of a sum into one packet */
+   unsigned num_sums; /* sums there are to fuse, fused or not */
    unsigned steps;
    unsigned step_packets[L2_MAX_STEPS];
    int64_t step_first[L2_MAX_STEPS];
@@ -136,11 +143,17 @@ struct l2 {
    /* an operation may only be scheduled when fewer than this many operations
     * that came before it in the program are still waiting */
    unsigned window;
+   /* a program with more constants than the bank holds is split into passes
+    * between rounds: the most constants one round may read, 0 for no limit */
+   unsigned round_constants;
+   bool deriv;
+   uint32_t round_bits[L2_MAX_STEPS][GRATE_FP_LOGICAL_WORDS];
 };
 
 static bool alu_is_plain_copy(const struct fp_alu_instr *a);
 static unsigned l2_fold_copies(struct l2 *s);
 static unsigned l2_cse_interp(struct l2 *s);
+static unsigned l2_fuse_sums(struct l2 *s);
 
 static int
 cls_find(struct l2 *s, int a)
@@ -316,6 +329,7 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
       o_->orig = s->num_ops;                                                 \
       o_->cls = s->num_ops;                                                  \
       o_->dst_def = -1;                                                      \
+      o_->leader = -1;                                                       \
       s->cls_parent[s->num_ops] = s->num_ops;                                \
       s->cls_row[s->num_ops] = -1;                                           \
       s->cls_pair[s->num_ops] = -1;                                          \
@@ -437,14 +451,11 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
          }
       }
       if (instr->tex & (1 << 10)) {
-         /* a biased fetch (bit 12) also reads the bias register, which this
-          * layout does not model: the old layout places it */
          /* An array fetch was right on the tablet with one row of
           * registers only: with two (shaders.random.texture.fragment.10)
           * the image was wrong though the evaluator found the layout equal
           * to the sequential program. */
-         if ((instr->tex & (0x10 | (1 << 12))) ||
-             (instr->tex_layer && s->rows != 1)) {
+         if ((instr->tex & 0x10) || (instr->tex_layer && s->rows != 1)) {
             ok = false;
             break;
          }
@@ -459,9 +470,12 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
           * use R0/R1. The other fetches may use R2/R3 */
          unsigned mask = 1;
          bool either = false;
+         /* A biased fetch (bit 12) reads the bias from R3 with the
+          * coordinates in R0/R1: it keeps that pair */
+         const bool bias = instr->tex & (1 << 12);
          /* An array fetch (a lowered cube map) also reads the layer, from
           * R2 with the coordinates in R0/R1: it keeps that pair. */
-         if (s->reinterp && !instr->tex_layer) {
+         if (s->reinterp && !instr->tex_layer && !bias) {
             bool again = false, all_dup = true;
             unsigned direct = 0;
             for (unsigned k = 0; k < 2; k++) {
@@ -497,7 +511,8 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
             }
          }
          op->pair_mask = mask;
-         const bool rel = (s->dyn_pair || either) && !instr->tex_layer;
+         const bool rel =
+            (s->dyn_pair || either) && !instr->tex_layer && !bias;
          const unsigned fixed = rel ? 0 : (mask == 2);
          op->tex_hi = fixed;
          for (unsigned k = 0; k < 2; k++) {
@@ -526,6 +541,18 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
                   s->defs[d].detached = false;
             }
             if (!ok || d < 0 || !tie(s, d, oi, 2, -1))
+               ok = false;
+            else
+               op->in[op->num_in++] = d;
+         }
+         if (ok && bias) {
+            int d = cur_fp20(&cur, 3);
+            if (d >= 0 && s->defs[d].detached) {
+               d = l2_new_copy(s, d, &ok);
+               if (ok)
+                  s->defs[d].detached = false;
+            }
+            if (!ok || d < 0 || !tie(s, d, oi, 3, -1))
                ok = false;
             else
                op->in[op->num_in++] = d;
@@ -758,7 +785,104 @@ l2_extract(struct l2 *s, const struct grate_fp_shader *fp)
       l2_cse_interp(s);
    if (ok && !getenv("GRATE_LAYOUT_NOFOLD"))
       s->folded = l2_fold_copies(s);
+   if (ok)
+      s->num_sums = l2_fuse_sums(s);
    return ok;
+}
+
+/* A multiply-add that can be a term of a sum done in one packet */
+static bool
+l2_is_term(const struct l2 *s, const struct l2_op *op)
+{
+   return op->kind == L2_ALU && !op->dead && op->alu.op == FP_ALU_OP_MAD &&
+          op->alu.condition == FP_CONDITION_ALWAYS &&
+          !op->alu.dst.saturate && op->alu.scale == FP_SCALE_NONE &&
+          !op->num_mates && op->leader < 0 && op->dst_def >= 0 &&
+          !s->defs[op->dst_def].quad && s->defs[op->dst_def].fixed_reg < 0;
+}
+
+/* The addend of a plain multiply: the zero source */
+static bool
+l2_no_addend(const struct l2_op *op)
+{
+   const struct fp_alu_src_operand *c = &op->alu.src[2];
+   return op->src_def[2] < 0 && c->index == 31 &&
+          c->datatype == FP_DATATYPE_FIXED10 && !c->sub_reg_select_high &&
+          !c->negate && !c->minus_one;
+}
+
+/* a.x * b.x + a.y * b.y + a.z * b.z is a multiply and a chain of
+ * multiply-adds, each adding to the one before. The hardware adds the
+ * products of one packet: with the accumulate bit on slots 1 and 2, slot 0
+ * holds the sum of its own result and their products, not their addends
+ * (measured on T30; NVIDIA's compiler builds its dot products this way). So
+ * make a chain of up to three that starts with a multiply one packet: the
+ * last one leads, the others only write the discard register. */
+static unsigned
+l2_fuse_sums(struct l2 *s)
+{
+   unsigned found = 0;
+   for (int i = s->num_ops - 1; i >= 0; i--) {
+      struct l2_op *lead = &s->ops[i];
+      if (!l2_is_term(s, lead))
+         continue;
+      /* the terms below the leader, the nearest first */
+      int terms[2];
+      unsigned n = 0;
+      const struct l2_op *last = lead;
+      while (n < 2) {
+         const struct fp_alu_src_operand *c = &last->alu.src[2];
+         const int d = last->src_def[2];
+         if (d < 0 || c->negate || c->absolute_value || c->scale_by_two ||
+             c->minus_one)
+            break;
+         const int w = s->defs[d].writer;
+         const struct l2_op *term = &s->ops[w];
+         if (s->defs[d].num_readers != 1 || s->defs[d].tie_k >= 0 ||
+             !l2_is_term(s, term) || term->dst_def != d)
+            break;
+         terms[n++] = w;
+         last = term;
+      }
+      while (n && !l2_no_addend(&s->ops[terms[n - 1]]))
+         n--;
+      found += n;
+      if (!n || !s->sums)
+         continue;
+
+      struct l2_op *above = lead;
+      for (unsigned k = 0; k < n; k++) {
+         struct l2_op *term = &s->ops[terms[k]];
+         const struct fp_alu_src_operand *c = &above->alu.src[2];
+         const int d = above->src_def[2];
+         /* how the addend was read, before it goes */
+         if (c->datatype != FP_DATATYPE_FIXED10)
+            term->alu.accumulate = FP_ACCUMULATE_WHOLE;
+         else if (s->defs[d].width == 1)
+            term->alu.accumulate = FP_ACCUMULATE_ONE_HALF;
+         else
+            term->alu.accumulate = c->sub_reg_select_high
+                                      ? FP_ACCUMULATE_HIGH
+                                      : FP_ACCUMULATE_LOW;
+         above->alu.src[2] = (struct fp_alu_src_operand){
+            .index = 31,
+            .datatype = FP_DATATYPE_FIXED10,
+         };
+         above->src_def[2] = -1;
+         s->defs[d].num_readers = 0;
+         s->defs[d].dead = true;
+         term->dst_def = -1;
+         term->alu.dst = (struct fp_alu_dst_operand){
+            .index = 31,
+            .write_low_sub_reg = true,
+            .write_high_sub_reg = true,
+         };
+         term->leader = i;
+         lead->mates[lead->num_mates++] = terms[k];
+         above = term;
+      }
+   }
+   return found;
 }
 
 /* The same varying component interpolated twice is the same value: later
@@ -1352,11 +1476,44 @@ place_unit(struct l2 *s, struct l2_op *op, unsigned step, int64_t gfirst)
    return true;
 }
 
+static void
+l2_limit_constants(struct l2 *s, const struct grate_fp_shader *fp)
+{
+   s->deriv = fp->uses_derivatives;
+   if (fp->info.num_constants > GRATE_FP_MAX_CONSTANTS)
+      s->round_constants = GRATE_FP_MAX_CONSTANTS - (s->deriv ? 4 : 0);
+}
+
+/* The constants the round of step would read with op added; false when the
+ * bank cannot hold them */
+static bool
+round_takes_constants(const struct l2 *s, const struct l2_op *op,
+                      unsigned step, uint32_t *bits)
+{
+   unsigned count = 0;
+
+   memcpy(bits, s->round_bits[step / s->rows],
+          sizeof(s->round_bits[0]));
+   for (unsigned i = 0; i < L2_SRCS; i++) {
+      int id = grate_fp_constant_id(op->alu.src[i].index);
+      /* with derivatives the reads of r32, r40, ... are the quad exchange */
+      if (id >= 0 && !(s->deriv && id % 8 == 0))
+         bits[id / 32] |= 1u << (id % 32);
+   }
+   for (unsigned i = 0; i < GRATE_FP_LOGICAL_WORDS; i++)
+      count += util_bitcount(bits[i]);
+   return count <= s->round_constants;
+}
+
 static bool
 place_alu(struct l2 *s, struct l2_op *op, unsigned step, int64_t g,
           unsigned packet, unsigned slot)
 {
+   uint32_t bits[GRATE_FP_LOGICAL_WORDS];
+
    if (!ops_ready(s, op, g, step))
+      return false;
+   if (s->round_constants && !round_takes_constants(s, op, step, bits))
       return false;
    /* the reads of a quad write need the packet two after it in the same round */
    if (op->dst_def >= 0 && s->defs[op->dst_def].quad &&
@@ -1392,6 +1549,8 @@ place_alu(struct l2 *s, struct l2_op *op, unsigned step, int64_t g,
       d->land = g + 2;
       d->last_read = g + 2;
    }
+   if (s->round_constants)
+      memcpy(s->round_bits[step / s->rows], bits, sizeof(bits));
    op->placed = true;
    op->step = step;
    op->packet = packet;
@@ -1412,6 +1571,32 @@ op_priority(const struct l2 *s, const struct l2_op *op, int64_t g,
              visible(s, op->src_def[k], g, step, false))
             bonus = 1000;
    return op->height + bonus;
+}
+
+/* The first operation of a sum in program order, else the operation itself:
+ * the scheduling window counts from it */
+static unsigned
+first_term(const struct l2 *s, unsigned i)
+{
+   unsigned first = i;
+   for (unsigned m = 0; m < s->ops[i].num_mates; m++)
+      first = MIN2(first, (unsigned)s->ops[i].mates[m]);
+   return first;
+}
+
+/* A sum needs the first free slot, and all its terms ready */
+static bool
+terms_ready(const struct l2 *s, const struct l2_op *op, int64_t g,
+            unsigned step, unsigned np)
+{
+   if (!ops_ready(s, op, g, step))
+      return false;
+   if (op->num_mates && np)
+      return false;
+   for (unsigned m = 0; m < op->num_mates; m++)
+      if (!ops_ready(s, &s->ops[op->mates[m]], g, step))
+         return false;
+   return true;
 }
 
 static bool
@@ -1538,6 +1723,7 @@ l2_schedule(struct l2 *s)
       }
    }
    compute_heights(s);
+   memset(s->round_bits, 0, sizeof(s->round_bits));
    if (getenv("GRATE_LAYOUT_DIAG"))
       fprintf(
          stderr,
@@ -1629,16 +1815,16 @@ l2_schedule(struct l2 *s)
          int64_t g = s->total_packets;
          int picked[4];
          unsigned np = 0;
-         for (unsigned slot = 0; slot < 4; slot++) {
+         while (np < 4) {
             int best = -1;
             for (unsigned i = 0; i < s->num_ops; i++) {
                struct l2_op *op = &s->ops[i];
-               if (op->placed || op->kind != L2_ALU)
+               if (op->placed || op->kind != L2_ALU || op->leader >= 0)
                   continue;
-               if (i >= first_waiting(s) + s->window &&
+               if (first_term(s, i) >= first_waiting(s) + s->window &&
                    !reads_quad(s, op))
                   continue;
-               if (!ops_ready(s, op, g, t))
+               if (!terms_ready(s, op, g, t, np))
                   continue;
                if (best < 0 || op_priority(s, op, g, t) >
                                   op_priority(s, &s->ops[best], g, t))
@@ -1650,6 +1836,12 @@ l2_schedule(struct l2 *s)
                if (!quad_packet_conflict(s, &s->ops[best], picked, np) &&
                    place_alu(s, &s->ops[best], t, g, p, np)) {
                   picked[np++] = best;
+                  for (unsigned m = 0; m < s->ops[best].num_mates; m++) {
+                     const int mate = s->ops[best].mates[m];
+                     if (!place_alu(s, &s->ops[mate], t, g, p, np))
+                        return false;
+                     picked[np++] = mate;
+                  }
                   placed = true;
                   break;
                }
@@ -1657,12 +1849,13 @@ l2_schedule(struct l2 *s)
                int next = -1;
                for (unsigned i = 0; i < s->num_ops; i++) {
                   struct l2_op *op = &s->ops[i];
-                  if (op->placed || op->kind != L2_ALU || (int)i == best)
+                  if (op->placed || op->kind != L2_ALU || (int)i == best ||
+                      op->leader >= 0)
                      continue;
-                  if (i >= first_waiting(s) + s->window &&
+                  if (first_term(s, i) >= first_waiting(s) + s->window &&
                       !reads_quad(s, op))
                      continue;
-                  if (!ops_ready(s, op, g, t))
+                  if (!terms_ready(s, op, g, t, np))
                      continue;
                   int pi = op_priority(s, op, g, t),
                       pb = op_priority(s, &s->ops[best], g, t);
@@ -2374,17 +2567,19 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
 {
    static struct l2 storage;
    struct l2 *s = &storage;
-   static const unsigned windows[] = {3, 5, 8, 12, 20, 40, 1000};
+   static const unsigned windows[] = {1,  2,  3,  4,  5,  6,  7,  8,  10, 12,
+                                      14, 16, 20, 24, 28, 32, 40, 56, 1000};
    struct cand {
       unsigned rows, window, steps, packets;
-      bool prop, detach, reinterp, dyn_pair, nodup;
-   } cands[28 * ARRAY_SIZE(windows)];
+      bool prop, detach, reinterp, dyn_pair, nodup, sums;
+   } cands[2 * 28 * ARRAY_SIZE(windows)];
    unsigned num_cands = 0;
 
    /* the quad exchange needs three register rows, as in NVIDIA's code */
    for (unsigned rows = fp->uses_derivatives ? 3 : 1; rows <= 4; rows++) {
-      for (unsigned w = 0; w < 7 * ARRAY_SIZE(windows); w++) {
-         const unsigned group = w / ARRAY_SIZE(windows);
+      for (unsigned w = 0; w < 2 * 7 * ARRAY_SIZE(windows); w++) {
+         const unsigned group = w / ARRAY_SIZE(windows) % 7;
+         const bool sums = w < 7 * ARRAY_SIZE(windows);
          /* groups 4 and 6 are +reinterp laid out as if no row were linked
           * twice (what the program did before the duplicate link worked): it
           * packs better for some programs; groups 5 and 6 also propagate the
@@ -2394,6 +2589,7 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
             continue;
          memset(s, 0, sizeof(*s));
          s->rows = rows;
+         l2_limit_constants(s, fp);
          s->nodup = nodup;
          s->prop = group >= 5;
          s->detach = group >= 1;
@@ -2401,6 +2597,7 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
          s->dyn_pair = group == 3;
          s->window = windows[w % ARRAY_SIZE(windows)];
          s->verbose = verbose && getenv("GRATE_LAYOUT_VERBOSE");
+         s->sums = sums && !getenv("GRATE_LAYOUT_NOSUM");
          if (!l2_extract(s, fp)) {
             if (verbose)
                fprintf(stderr, "GRATE LAYOUT2: cannot extract the program\n");
@@ -2412,6 +2609,9 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
          /* nothing to propagate: the same program as the candidate without
           * +prop */
          if (s->prop && !s->num_propped)
+            continue;
+         /* without sums to fuse, the second half repeats the first */
+         if (!sums && !s->num_sums)
             continue;
          /* nothing to re-interpolate and no fetch in R2/R3: the same
           * program as the +detach candidate */
@@ -2436,7 +2636,7 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
                           s->steps,    (unsigned)s->total_packets,
                           s->prop,     s->detach,
                           s->reinterp, s->dyn_pair,
-                          s->nodup};
+                          s->nodup,    s->sums};
       }
    }
    /* best first: fewest steps, then packets, then rows */
@@ -2496,12 +2696,14 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
          continue;
       memset(s, 0, sizeof(*s));
       s->rows = cands[c].rows;
+      l2_limit_constants(s, fp);
       s->window = cands[c].window;
       s->detach = cands[c].detach;
       s->reinterp = cands[c].reinterp;
       s->dyn_pair = cands[c].dyn_pair;
       s->nodup = cands[c].nodup;
       s->prop = cands[c].prop;
+      s->sums = cands[c].sums;
       if (!l2_extract(s, fp) || !l2_schedule(s) || !l2_allocate(s))
          continue;
 
