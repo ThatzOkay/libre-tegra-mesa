@@ -15,7 +15,7 @@
 #include "fp/blend.h"
 
 /* Hardware surface slot of the stencil plane (slot 0 is depth, colour output
- * i is slot i + 1). */
+ * 0 is slot 1 and output i > 0 is slot i + 4, like the Windows driver). */
 #define GRATE_STENCIL_SLOT 2
 
 struct grate_framebuffer_state {
