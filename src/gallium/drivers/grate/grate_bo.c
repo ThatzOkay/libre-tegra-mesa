@@ -500,6 +500,7 @@ grate_bo_import(struct grate_device *drm, int fd)
          grate_bo_ref(bo);
    }
    bo->shared = true;
+   bo->imported = true;
    pthread_mutex_unlock(&drm->bo_map_lock);
    
    assert(bo->drm != NULL && "post-condition");

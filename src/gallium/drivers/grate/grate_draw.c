@@ -10,6 +10,7 @@
 
 #include "grate_common.h"
 #include "grate_context.h"
+#include "grate_bo.h"
 #include "grate_draw.h"
 #include "grate_prof.h"
 #include "grate_program.h"
@@ -503,6 +504,19 @@ grate_draw_dual(struct pipe_context *pcontext,
    context->dual_pass = 0;
 }
 
+static bool
+draws_to_imported_bo(const struct grate_context *context)
+{
+   const struct pipe_framebuffer_state *fb = &context->framebuffer.base;
+
+   for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+      if (fb->cbufs[i].texture &&
+          grate_resource(fb->cbufs[i].texture)->bo->imported)
+         return true;
+   }
+   return false;
+}
+
 static void
 grate_draw_vbo(struct pipe_context *pcontext,
                const struct pipe_draw_info *info,
@@ -756,9 +770,15 @@ grate_draw_vbo(struct pipe_context *pcontext,
                  grate_stream_open_relocs(stream) - relocs_before,
                  reloc_bound);
 
-   err = grate_stream_commit(stream);
+   /* A buffer from elsewhere can be handed on without any call that reaches
+    * the driver (Chromium commits its dma-bufs with no flush in between), and
+    * an unsubmitted draw has no fence for the reader to wait on. */
+   if (draws_to_imported_bo(context))
+      err = grate_stream_flush(stream, false);
+   else
+      err = grate_stream_commit(stream);
    if (err < 0)
-      grate_loge("grate_stream_commit() failed: %d\n", err);
+      grate_loge("submit after draw failed: %d\n", err);
 
    if (info->index_size && info->has_user_indices)
       pipe_resource_reference(&index_buffer, NULL);
