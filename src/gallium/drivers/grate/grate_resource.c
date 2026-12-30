@@ -1,3 +1,6 @@
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <stdio.h>
 
 #include "util/format/u_format.h"
@@ -1083,6 +1086,123 @@ grate_flush_resource(struct pipe_context *ctx, struct pipe_resource *resource)
       grate_loge("resource submit failed: %d\n", err);
 }
 
+/* Every channel a byte that averages as it is stored: unorm, not sRGB */
+static bool
+grate_format_is_bytes(const struct util_format_description *desc)
+{
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+      return false;
+   for (unsigned c = 0; c < desc->nr_channels; c++)
+      if (desc->channel[c].size != 8 ||
+          (desc->channel[c].type != UTIL_FORMAT_TYPE_VOID &&
+           (desc->channel[c].type != UTIL_FORMAT_TYPE_UNSIGNED ||
+            !desc->channel[c].normalized)))
+         return false;
+   return true;
+}
+
+/* One level from the one above, both tightly packed. A side of one texel
+ * has no neighbour: it is averaged with itself. Inlined with a constant
+ * cpp so that the loop is vectorized. */
+static ALWAYS_INLINE void
+grate_halve_bytes(uint8_t *restrict dst, const uint8_t *restrict src,
+                  unsigned sw, unsigned sh, unsigned dw, unsigned dh,
+                  const unsigned cpp)
+{
+   const unsigned right = sw > 1 ? cpp : 0;
+   const unsigned below = sh > 1 ? sw * cpp : 0;
+
+   for (unsigned y = 0; y < dh; y++) {
+      const uint8_t *top = src + (size_t)2 * y * sw * cpp;
+      for (unsigned x = 0; x < dw; x++)
+         for (unsigned c = 0; c < cpp; c++) {
+            const uint8_t *t = top + 2 * x * cpp + c;
+            dst[((size_t)y * dw + x) * cpp + c] =
+               (t[0] + t[right] + t[below] + t[below + right] + 2) >> 2;
+         }
+   }
+}
+
+/* Copy out of a buffer object. Its mapping is not cached, so the time goes
+ * into the number of bus transfers: load 64 bytes at a time. */
+static void
+grate_read_uncached(void *dst, const void *src, size_t size)
+{
+   uint8_t *d = dst;
+   const uint8_t *s = src;
+
+#ifdef __ARM_NEON
+   for (; size >= 64; size -= 64, s += 64, d += 64) {
+      const uint8x16x4_t block = vld1q_u8_x4(s);
+      vst1q_u8_x4(d, block);
+   }
+#endif
+   memcpy(d, s, size);
+}
+
+/* The levels of byte formats, which are nearly all of them: the base level
+ * is read from the buffer once (reading it is slow, it is not cached) and
+ * every level is then made from a copy in normal memory */
+static bool
+grate_generate_byte_mipmap(struct grate_resource *resource,
+                           unsigned base_level, unsigned last_level,
+                           unsigned first_layer, unsigned last_layer,
+                           unsigned cpp)
+{
+   struct pipe_resource *pt = &resource->b;
+   const unsigned width = u_minify(pt->width0, base_level);
+   const unsigned height = u_minify(pt->height0, base_level);
+   uint8_t *above = MALLOC((size_t)width * height * cpp);
+   uint8_t *below = MALLOC((size_t)width * height * cpp);
+   void *map;
+
+   /* the mapping waits for the GPU */
+   if (!above || !below || grate_bo_map(resource->bo, &map)) {
+      FREE(above);
+      FREE(below);
+      return false;
+   }
+
+   for (unsigned layer = first_layer; layer <= last_layer; layer++) {
+      const uint8_t *src = (const uint8_t *)map +
+                           resource->level_offset[base_level] +
+                           layer * grate_layer_stride(resource, base_level);
+      for (unsigned y = 0; y < height; y++)
+         grate_read_uncached(above + (size_t)y * width * cpp,
+                             src + y * resource->level_pitch[base_level],
+                             width * cpp);
+
+      for (unsigned level = base_level + 1; level <= last_level; level++) {
+         const unsigned sw = u_minify(pt->width0, level - 1);
+         const unsigned sh = u_minify(pt->height0, level - 1);
+         const unsigned dw = u_minify(pt->width0, level);
+         const unsigned dh = u_minify(pt->height0, level);
+         uint8_t *dst = (uint8_t *)map + resource->level_offset[level] +
+                        layer * grate_layer_stride(resource, level);
+
+         if (cpp == 4)
+            grate_halve_bytes(below, above, sw, sh, dw, dh, 4);
+         else if (cpp == 1)
+            grate_halve_bytes(below, above, sw, sh, dw, dh, 1);
+         else
+            grate_halve_bytes(below, above, sw, sh, dw, dh, cpp);
+         for (unsigned y = 0; y < dh; y++)
+            memcpy(dst + y * resource->level_pitch[level],
+                   below + (size_t)y * dw * cpp, dw * cpp);
+
+         uint8_t *swap = above;
+         above = below;
+         below = swap;
+      }
+   }
+
+   grate_bo_unmap(resource->bo);
+   FREE(above);
+   FREE(below);
+   return true;
+}
+
 /*
  * glGenerateMipmap on the CPU: each level is the 2x2 average of the level
  * above. Mesa's fallback (util_gen_mipmap) blits every level to the next
@@ -1112,6 +1232,10 @@ grate_generate_mipmap(struct pipe_context *pcontext, struct pipe_resource *pt,
        util_format_is_pure_integer(format) ||
        cpp != util_format_get_blocksize(pt->format))
       return false;
+
+   if (grate_format_is_bytes(desc))
+      return grate_generate_byte_mipmap(resource, base_level, last_level,
+                                        first_layer, last_layer, cpp);
 
    unsigned src_width = u_minify(pt->width0, base_level);
    float *rows = MALLOC(src_width * 4 * sizeof(float) * 3);
