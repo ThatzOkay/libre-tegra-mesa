@@ -129,13 +129,14 @@ grate_set_framebuffer_state(struct pipe_context *pcontext,
 
    util_copy_framebuffer_state(cso, framebuffer);
 
-   /* Slot 0 is the fixed depth target. Keep colour output i at i + 1,
-    * even without depth, matching the fragment compiler's DW stores.
+   /* Slot 0 is the fixed depth target. Colour output 0 is slot 1, the one
+    * the fragment compiler stores to, even without depth. The other outputs
+    * follow the stencil (slot 2) and fragment spill (slot 4) surfaces.
     */
    for (unsigned int i = 0; i < framebuffer->nr_cbufs; i++) {
       if (framebuffer->cbufs[i].texture)
-         grate_add_render_target(context, &framebuffer->cbufs[i], i + 1,
-                                 false);
+         grate_add_render_target(context, &framebuffer->cbufs[i],
+                                 i ? i + 4 : 1, false);
    }
    
    if (framebuffer->zsbuf.texture) {
@@ -151,19 +152,9 @@ grate_set_framebuffer_state(struct pipe_context *pcontext,
 
       if (stencil_only ||
           grate_resource(framebuffer->zsbuf.texture)->stencil_offset) {
-         /* Windows puts colour output n > 0 at slot n + 4 to keep slot 2 for
-          * stencil; we use n + 1, so a second colour buffer would share the
-          * slot. OpenGL ES 2 has one colour buffer: give up stencil rather
-          * than corrupt it. */
-         if (framebuffer->nr_cbufs > GRATE_STENCIL_SLOT - 1 &&
-             framebuffer->cbufs[GRATE_STENCIL_SLOT - 1].texture) {
-            fprintf(stderr, "GRATE: stencil is not available with more than "
-                            "one colour buffer\n");
-         } else {
-            grate_add_render_target(context, &framebuffer->zsbuf,
-                                    GRATE_STENCIL_SLOT, true);
-            context->framebuffer.has_stencil = true;
-         }
+         grate_add_render_target(context, &framebuffer->zsbuf,
+                                 GRATE_STENCIL_SLOT, true);
+         context->framebuffer.has_stencil = true;
       }
    }
 
