@@ -7,6 +7,8 @@
 #include "util/u_helpers.h"
 #include "util/u_inlines.h"
 #include "util/u_prim.h"
+#include "util/u_upload_mgr.h"
+#include "util/u_vbuf.h"
 
 #include "grate_common.h"
 #include "grate_context.h"
@@ -310,6 +312,89 @@ grate_init_state(struct grate_context *context, uint32_t **ptrp)
    *ptrp = ptr;
 
    return 0;
+}
+
+static void
+grate_release_shadow_uploads(struct grate_context *context)
+{
+   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
+      pipe_resource_reference(&context->vb_upload[i].resource, NULL);
+}
+
+/*
+ * Copy what the draw reads of every shadowed vertex buffer into the upload
+ * buffer. Must run before the draw's job is opened.
+ */
+static bool
+grate_upload_shadow_vertices(struct grate_context *context,
+                             const struct pipe_draw_info *info,
+                             const struct pipe_draw_start_count_bias *draw)
+{
+   const struct grate_vertex_state *vs = context->vs;
+   unsigned first = 0, last = 0;
+   bool have_range = false;
+
+   /* one copy per buffer: the bindings of an interleaved array share it */
+   for (unsigned i = 0; i < vs->num_elements; i++) {
+      const unsigned index = vs->elements[i].buffer_index;
+      struct pipe_resource *buffer = context->vbs.vb[index].buffer.resource;
+      const struct grate_resource *r = grate_resource(buffer);
+      unsigned lo = UINT_MAX, hi = 0, out;
+      struct pipe_resource *upload = NULL;
+
+      if (!r->shadow || context->vb_upload[index].resource)
+         continue;
+
+      if (!have_range) {
+         if (info->index_size) {
+            u_vbuf_get_minmax_index(&context->base, info, draw, &first, &last);
+            first += draw->index_bias;
+            last += draw->index_bias;
+         } else {
+            first = draw->start;
+            last = draw->start + draw->count - 1;
+         }
+         have_range = true;
+      }
+
+      for (unsigned j = i; j < vs->num_elements; j++) {
+         const struct grate_vertex_element *e = vs->elements + j;
+         const struct pipe_vertex_buffer *vb =
+            context->vbs.vb + e->buffer_index;
+
+         if (vb->buffer.resource != buffer)
+            continue;
+         const unsigned base = vb->buffer_offset + e->offset;
+         lo = MIN2(lo, base + first * e->stride);
+         hi = MAX2(hi, base + last * e->stride + e->size);
+      }
+
+      /* keep the alignment of the elements: copy from a multiple of 16 */
+      lo &= ~15u;
+      hi = MIN2(hi, r->b.width0);
+      if (lo >= hi) {
+         grate_loge("draw reads past the end of a vertex buffer\n");
+         return false;
+      }
+
+      /* out >= lo, so that the address of vertex 0 stays in the upload */
+      u_upload_data_ref(context->base.stream_uploader, lo, hi - lo, 16,
+                        (const uint8_t *)r->shadow + lo, &out, &upload);
+      if (!upload)
+         return false;
+
+      for (unsigned j = i; j < vs->num_elements; j++) {
+         const unsigned other = vs->elements[j].buffer_index;
+
+         if (context->vbs.vb[other].buffer.resource != buffer)
+            continue;
+         pipe_resource_reference(&context->vb_upload[other].resource, upload);
+         context->vb_upload[other].delta = out - lo;
+      }
+      pipe_resource_reference(&upload, NULL);
+   }
+
+   return true;
 }
 
 static void grate_draw_vbo(struct pipe_context *pcontext,
@@ -621,6 +706,39 @@ grate_draw_vbo(struct pipe_context *pcontext,
    if (!textures_ok)
       return;
 
+   if (!grate_upload_shadow_vertices(context, info, draws)) {
+      grate_release_shadow_uploads(context);
+      return;
+   }
+
+   /* user indices and shadowed index buffers go through the upload buffer */
+   struct pipe_resource *index_buffer = NULL;
+   unsigned index_offset = 0;
+   const bool upload_indices =
+      info->index_size &&
+      (info->has_user_indices ||
+       grate_resource(info->index.resource)->shadow);
+
+   if (upload_indices) {
+      const unsigned first_byte = draws->start * info->index_size;
+      const uint8_t *indices =
+         info->has_user_indices
+            ? info->index.user
+            : grate_resource(info->index.resource)->shadow;
+
+      u_upload_data_ref(pcontext->stream_uploader, 0,
+                        draws->count * info->index_size, 64,
+                        indices + first_byte, &index_offset, &index_buffer);
+      if (!index_buffer) {
+         grate_loge("could not upload the indices\n");
+         grate_release_shadow_uploads(context);
+         return;
+      }
+   } else if (info->index_size) {
+      index_buffer = info->index.resource;
+      index_offset = draws->start * info->index_size;
+   }
+
    GRATE_PROF_ENTER(GRATE_PROF_STREAM);
    const unsigned reloc_bound =
       grate_emit_state_relocs(context) + (info->index_size ? 1 : 0);
@@ -628,12 +746,18 @@ grate_draw_vbo(struct pipe_context *pcontext,
    if (err < 0) {
       GRATE_PROF_LEAVE();
       grate_loge("grate_stream_reserve() failed: %d\n", err);
+      if (upload_indices)
+         pipe_resource_reference(&index_buffer, NULL);
+      grate_release_shadow_uploads(context);
       return;
    }
    err = grate_stream_begin(stream, &ptr);
    GRATE_PROF_LEAVE();
    if (err < 0) {
       grate_loge("grate_stream_begin() failed: %d\n", err);
+      if (upload_indices)
+         pipe_resource_reference(&index_buffer, NULL);
+      grate_release_shadow_uploads(context);
       return;
    }
    /* the device lock is ours from here: no other thread flushes this job or
@@ -669,20 +793,8 @@ grate_draw_vbo(struct pipe_context *pcontext,
    GRATE_PUSHBUF_WORD(ptr, host1x_opcode_incr(REG_TGR3D_IDX_ATTR_MASK, 1));
    GRATE_PUSHBUF_WORD(ptr, ((uint32_t)context->vs->mask << 16) | out_mask);
 
-   struct pipe_resource *index_buffer = NULL;
    unsigned offset = 0;
    if (info->index_size > 0) {
-      unsigned index_offset = 0;
-      if (info->has_user_indices) {
-         if (!util_upload_index_buffer(pcontext, info, draws, &index_buffer, &index_offset, 64)) {
-            fprintf(stderr, "%s: util_upload_index_buffer() failed\n", __func__);
-            grate_stream_abort(stream, relocs_before, false);
-            return;
-         }
-      } else
-         index_buffer = info->index.resource;
-
-      index_offset += draws->start * info->index_size;
       GRATE_PUSHBUF_WORD(ptr, host1x_opcode_incr(REG_TGR3D_IDX_INDEX_BASE, 1));
       grate_stream_push_read_reloc(stream, &ptr, grate_resource(index_buffer)->bo, index_offset);
    } else
@@ -746,8 +858,9 @@ grate_draw_vbo(struct pipe_context *pcontext,
       grate_loge("grate_stream_push_sync_cond() failed: %d\n", err);
       /* the sync point count of the job is unknown now: drop it */
       grate_stream_abort(stream, relocs_before, true);
-      if (info->index_size && info->has_user_indices)
+      if (upload_indices)
          pipe_resource_reference(&index_buffer, NULL);
+      grate_release_shadow_uploads(context);
       return;
    }
 
@@ -780,8 +893,9 @@ grate_draw_vbo(struct pipe_context *pcontext,
    if (err < 0)
       grate_loge("submit after draw failed: %d\n", err);
 
-   if (info->index_size && info->has_user_indices)
+   if (upload_indices)
       pipe_resource_reference(&index_buffer, NULL);
+   grate_release_shadow_uploads(context);
 }
 
 void

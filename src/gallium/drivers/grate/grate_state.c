@@ -676,6 +676,7 @@ grate_create_vertex_state(struct pipe_context *pcontext, unsigned int count,
       dst->buffer_index = src->vertex_buffer_index;
       dst->offset = src->src_offset;
       dst->stride = src->src_stride;
+      dst->size = util_format_get_blocksize(src->src_format);
       mask |= 1 << i;
    }
 
@@ -715,12 +716,19 @@ emit_attribs(struct grate_context *context, uint32_t **ptrp)
       assert(!vb->is_user_buffer);
       r = grate_resource(vb->buffer.resource);
 
+      unsigned offset = vb->buffer_offset + e->offset;
+
+      if (context->vb_upload[e->buffer_index].resource) {
+         r = grate_resource(context->vb_upload[e->buffer_index].resource);
+         offset += context->vb_upload[e->buffer_index].delta;
+      }
+
       uint32_t attrib = e->attrib;
       assert(e->stride < 1 << 24);
       attrib |= TGR3D_IDX_ATTRIBUTE_MODE_ATTR_STRIDE(e->stride);
 
       GRATE_PUSHBUF_WORD(*ptrp, host1x_opcode_incr(REG_TGR3D_IDX_ATTRIBUTE_BASE(i), 2));
-      grate_stream_push_read_reloc(stream, ptrp, r->bo, vb->buffer_offset + e->offset);
+      grate_stream_push_read_reloc(stream, ptrp, r->bo, offset);
       GRATE_PUSHBUF_WORD(*ptrp, attrib);
    }
 }

@@ -29,6 +29,8 @@ struct grate_vertex_element {
    unsigned int buffer_index;
    unsigned int offset;
    unsigned int stride;
+   /* bytes of one element */
+   unsigned int size;
 };
 
 struct grate_vertex_state {

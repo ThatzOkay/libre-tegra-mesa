@@ -66,6 +66,8 @@ struct grate_bo *grate_bo_ref(struct grate_bo *bo);
 void grate_bo_unref(struct grate_bo *bo);
 int grate_bo_get_handle(struct grate_bo *bo, uint32_t *handle);
 int grate_bo_wait(struct grate_bo *bo);
+/* true while a job, submitted or not, still uses the BO */
+bool grate_bo_busy(struct grate_bo *bo);
 /* Submit the open job if it uses the BO, without waiting for the GPU. */
 int grate_bo_submit(struct grate_bo *bo);
 /* Buffers up to this size keep their CPU mapping after grate_bo_unmap(). */
