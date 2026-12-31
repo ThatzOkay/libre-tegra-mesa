@@ -177,11 +177,15 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
             return err;
     }
     /* Same-channel submissions execute in order. Across channels (especially
-     * gr3d draw -> gr2d clear/copy), finish the previous use first.
+     * gr3d draw -> gr2d clear/copy) the kernel holds the job back by the
+     * fences of its buffers: a writer waits for every user, a reader for the
+     * writers. The CPU only waits when a third channel would leave no room to
+     * remember an earlier one, or with grate_cpu_cross_wait().
      */
     for (i = 0; i < job->num_buffers; i++) {
         struct grate_bo *bo = grate_lookup_bo(drm, job->buffers[i].mapping);
-        if (bo->pending_channel && bo->pending_channel != channel) {
+        if (bo->pending_channel && bo->pending_channel != channel &&
+            (grate_cpu_cross_wait() || (bo->other_channel && bo->other_channel != channel))) {
             grate_bo_wait_why = "cross-channel";
             err = grate_bo_wait(bo);
             if (err)
@@ -326,6 +330,10 @@ drm_tegra_job_submit(struct drm_tegra_job *job, struct drm_tegra_fence *fence)
     for (i = 0; i < job->num_buffers; i++) {
         struct grate_bo *bo = grate_lookup_bo(drm, job->buffers[i].mapping);
         if (bo->pending_channel != channel) {
+            /* keep the other channel's use; ours is ordered behind it only
+             * if one of the two writes */
+            bo->other_channel = bo->pending_channel;
+            bo->other = bo->pending;
             grate_bo_ref(bo);
             util_dynarray_append_typed(&channel->pending_bos, struct grate_bo *, bo);
         }
