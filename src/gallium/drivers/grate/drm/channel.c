@@ -143,6 +143,8 @@ int drm_tegra_channel_drain(struct drm_tegra_channel *channel)
         struct grate_bo *bo = *item;
         if (bo->pending_channel == channel)
             bo->pending_channel = NULL;
+        if (bo->other_channel == channel)
+            bo->other_channel = NULL;
         grate_bo_unref(bo);
     }
     util_dynarray_clear(&channel->pending_bos);
@@ -186,13 +188,17 @@ int drm_tegra_channel_throttle(struct drm_tegra_channel *channel)
          * values count the jobs of the channel. */
         if (i >= channel->frame_bos ||
             (bo->pending_channel == channel &&
-             (int32_t)(bo->pending.value - channel->frame.value) > 0)) {
+             (int32_t)(bo->pending.value - channel->frame.value) > 0) ||
+            (bo->other_channel == channel &&
+             (int32_t)(bo->other.value - channel->frame.value) > 0)) {
             bos[kept++] = bo;
             continue;
         }
 
         if (bo->pending_channel == channel)
             bo->pending_channel = NULL;
+        if (bo->other_channel == channel)
+            bo->other_channel = NULL;
         grate_bo_unref(bo);
     }
 

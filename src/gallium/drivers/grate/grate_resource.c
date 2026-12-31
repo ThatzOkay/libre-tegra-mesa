@@ -1013,7 +1013,7 @@ grate_clear(struct pipe_context *pcontext, unsigned int buffers,
    }
    
    grate_stream_end(stream, &ptr);
-   grate_stream_flush(stream, true);
+   grate_stream_flush(stream, grate_cpu_cross_wait());
 }
 
 static void
@@ -1043,7 +1043,7 @@ grate_clear_render_target(struct pipe_context *pipe,
         util_format_get_blocksize(dst->format), dstx, dsty, width, height);
 
    grate_stream_end(stream, &ptr);
-   grate_stream_flush(stream, true);
+   grate_stream_flush(stream, grate_cpu_cross_wait());
 }
 
 static void
@@ -1073,7 +1073,7 @@ grate_clear_depth_stencil(struct pipe_context *pipe,
             height);
 
    grate_stream_end(stream, &ptr);
-   grate_stream_flush(stream, true);
+   grate_stream_flush(stream, grate_cpu_cross_wait());
 }
 
 static void

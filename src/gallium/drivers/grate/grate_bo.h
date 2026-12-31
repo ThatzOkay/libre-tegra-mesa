@@ -43,6 +43,10 @@ struct grate_bo {
      */
     struct drm_tegra_channel *pending_channel;
     struct drm_tegra_fence pending;
+    /* An earlier use on another channel that may still be running: two jobs
+     * that only read do not wait for each other. */
+    struct drm_tegra_channel *other_channel;
+    struct drm_tegra_fence other;
     /* Serial of the open job that uses this BO and was not submitted yet,
      * 0 if none: the CPU must submit it before touching the BO. */
     uint32_t open_batch;
@@ -66,6 +70,9 @@ struct grate_bo *grate_bo_ref(struct grate_bo *bo);
 void grate_bo_unref(struct grate_bo *bo);
 int grate_bo_get_handle(struct grate_bo *bo, uint32_t *handle);
 int grate_bo_wait(struct grate_bo *bo);
+/* GRATE_CPU_CROSS_WAIT=1: let the CPU order gr2d and gr3d, as before the
+ * buffer fences did */
+bool grate_cpu_cross_wait(void);
 /* Submit the open job if it uses the BO, without waiting for the GPU. */
 int grate_bo_submit(struct grate_bo *bo);
 /* Buffers up to this size keep their CPU mapping after grate_bo_unmap(). */

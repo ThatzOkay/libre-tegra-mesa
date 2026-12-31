@@ -257,6 +257,16 @@ wait_shared(struct grate_bo *bo)
    return ret ? 0 : -ETIMEDOUT;
 }
 
+bool
+grate_cpu_cross_wait(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0)
+      enabled = getenv("GRATE_CPU_CROSS_WAIT") != NULL;
+   return enabled;
+}
+
 int
 grate_bo_wait(struct grate_bo *bo)
 {
@@ -280,6 +290,10 @@ grate_bo_wait(struct grate_bo *bo)
    if (bo->pending_channel) {
       blocked = true;
       ret = drm_tegra_fence_wait(&bo->pending, 1000000000UL, "bo");
+   }
+   if (!ret && bo->other_channel) {
+      blocked = true;
+      ret = drm_tegra_fence_wait(&bo->other, 1000000000UL, "bo");
    }
    if (!ret && bo->shared)
       ret = wait_shared(bo);
