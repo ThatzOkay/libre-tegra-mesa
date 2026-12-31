@@ -10,6 +10,7 @@
 #include "util/u_surface.h"
 #include "util/u_transfer.h"
 #include "util/u_inlines.h"
+#include "util/u_debug.h"
 
 #include "grate_common.h"
 #include "grate_bo.h"
@@ -74,9 +75,52 @@ grate_resource_destroy(struct pipe_screen *pscreen,
 {
    struct grate_resource *resource = grate_resource(presource);
 
+   FREE(resource->shadow);
    grate_bo_unref(resource->bo);
    grate_bo_unref(resource->sampler_bo);
    FREE(resource);
+}
+
+/*
+ * Count the writes that have to wait for the GPU. After too many of them in
+ * a row, copy the buffer to CPU memory, where writes never wait again.
+ */
+static void
+grate_buffer_track_write(struct grate_resource *resource)
+{
+   static int enabled = -1;
+   const unsigned draw_binds = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER;
+   const struct pipe_resource *b = &resource->b;
+   void *map, *shadow;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("GRATE_BUSY_SHADOW", true);
+
+   /* only buffers that nothing but the vertex fetch reads */
+   if (!enabled || !(b->bind & draw_binds) || (b->bind & ~draw_binds) ||
+       (b->flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                    PIPE_RESOURCE_FLAG_MAP_COHERENT)) ||
+       resource->bo->shared)
+      return;
+
+   if (!grate_bo_busy(resource->bo)) {
+      resource->busy_writes = 0;
+      return;
+   }
+   if (++resource->busy_writes <= GRATE_MAX_BUSY_WRITES)
+      return;
+
+   shadow = MALLOC(b->width0);
+   if (!shadow)
+      return;
+   grate_bo_wait_why = "xfer-map buffer";
+   if (grate_bo_map(resource->bo, &map)) {
+      FREE(shadow);
+      return;
+   }
+   memcpy(shadow, map, b->width0);
+   grate_bo_unmap(resource->bo);
+   resource->shadow = shadow;
 }
 
 static void *
@@ -101,6 +145,17 @@ grate_resource_transfer_map(struct pipe_context *pcontext,
       return NULL;
    ptrans = &gtrans->b;
 
+   if (presource->target == PIPE_BUFFER && !resource->shadow &&
+       (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_UNSYNCHRONIZED))
+      grate_buffer_track_write(resource);
+
+   if (resource->shadow) {
+      ret = (uint8_t *)resource->shadow + box->x;
+      ptrans->stride = resource->level_pitch[level];
+      ptrans->layer_stride = grate_layer_stride(resource, level);
+      goto done;
+   }
+
    /* The upload manager and the state tracker only write ranges the GPU has
     * not been given, so an unsynchronized map must not wait for the last draw.
     */
@@ -119,6 +174,7 @@ grate_resource_transfer_map(struct pipe_context *pcontext,
          box->z * ptrans->layer_stride + box->y * ptrans->stride +
          box->x * util_format_get_blocksize(presource->format);
 
+done:
    pipe_resource_reference(&ptrans->resource, presource);
    ptrans->level = level;
    ptrans->usage = usage;
@@ -133,7 +189,8 @@ grate_resource_transfer_unmap(struct pipe_context *pcontext,
                               struct pipe_transfer *transfer)
 {
    struct grate_context *context = grate_context(pcontext);
-   grate_bo_unmap(grate_resource(transfer->resource)->bo);
+   if (!grate_resource(transfer->resource)->shadow)
+      grate_bo_unmap(grate_resource(transfer->resource)->bo);
 
    pipe_resource_reference(&transfer->resource, NULL);
    slab_free(&context->transfer_pool, transfer);
@@ -468,10 +525,14 @@ grate_resource_copy_region(struct pipe_context *pcontext,
       return;
    }
 
-   /* the mapping waits for the GPU */
+   /* the mapping waits for the GPU; a shadowed buffer is in CPU memory */
+   src_map = src->shadow;
+   dst_map = dst->shadow;
    grate_bo_wait_why = "blit-copy src";
-   if (grate_bo_map(src->bo, &src_map) ||
-       (grate_bo_wait_why = "blit-copy dst", grate_bo_map(dst->bo, &dst_map)))
+   if (!src_map && grate_bo_map(src->bo, &src_map))
+      return;
+   grate_bo_wait_why = "blit-copy dst";
+   if (!dst_map && grate_bo_map(dst->bo, &dst_map))
       return;
 
    util_copy_box((uint8_t *)dst_map + dst->level_offset[dst_level],
@@ -483,8 +544,9 @@ grate_resource_copy_region(struct pipe_context *pcontext,
                  grate_layer_stride(src, src_level),
                  box->x, box->y, box->z);
 
-   grate_bo_unmap(src->bo);
-   if (dst->bo != src->bo)
+   if (!src->shadow)
+      grate_bo_unmap(src->bo);
+   if (!dst->shadow && dst->bo != src->bo)
       grate_bo_unmap(dst->bo);
 }
 

@@ -26,7 +26,17 @@ struct grate_resource {
     */
    unsigned int stencil_offset;
    unsigned int stencil_pitch;
+
+   /* A vertex or index buffer that is often written while the GPU uses it
+    * lives here instead of in `bo`: draws copy the range they read into the
+    * upload buffer. NULL: the buffer is in `bo`. */
+   void *shadow;
+   /* writes in a row that found `bo` busy */
+   unsigned int busy_writes;
 };
+
+/* As NVIDIA's libGLESv2 does: wait this often, then move to `shadow`. */
+#define GRATE_MAX_BUSY_WRITES 4
 
 struct grate_transfer {
    struct pipe_transfer b;

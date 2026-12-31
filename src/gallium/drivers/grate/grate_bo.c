@@ -257,6 +257,21 @@ wait_shared(struct grate_bo *bo)
    return ret ? 0 : -ETIMEDOUT;
 }
 
+bool
+grate_bo_busy(struct grate_bo *bo)
+{
+   struct grate_stream *batch;
+   bool open;
+
+   pthread_mutex_lock(&bo->drm->stream_lock);
+   batch = bo->drm->batch_stream;
+   open = bo->open_batch && batch && batch->batch_serial == bo->open_batch;
+   pthread_mutex_unlock(&bo->drm->stream_lock);
+
+   return open || (bo->pending_channel &&
+                   drm_tegra_fence_wait(&bo->pending, 0, "busy") != 0);
+}
+
 int
 grate_bo_wait(struct grate_bo *bo)
 {

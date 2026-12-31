@@ -41,6 +41,13 @@ struct grate_context {
    struct pipe_context base;
 
    struct grate_device *drm;
+   /* per vertex buffer, set for the current draw when the buffer is shadowed:
+    * the upload holding the range, and what to add to an offset into it */
+   struct {
+      struct pipe_resource *resource;
+      unsigned delta;
+   } vb_upload[PIPE_MAX_ATTRIBS];
+
    struct grate_bo *spill_bo;
    unsigned spill_size;
    /* the registers of the pixels in flight between the epochs of a
