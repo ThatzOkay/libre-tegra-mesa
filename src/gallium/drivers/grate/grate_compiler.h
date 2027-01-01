@@ -234,6 +234,7 @@ struct grate_fp_shader {
    uint16_t input_key[16];
    bool register_pressure;
    const struct tgsi_full_instruction *current_instruction;
+   const struct tgsi_full_instruction *code_start;
    const struct tgsi_full_instruction *code_end;
    uint8_t pinned[72];
    bool spill_used[GRATE_FP_MAX_SPILLS];
