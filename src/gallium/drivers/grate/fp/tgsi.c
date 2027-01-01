@@ -956,8 +956,6 @@ emit_load_scalar(struct grate_fp_shader *fp,
 {
    struct fp_instr *inst = CALLOC_STRUCT(fp_instr);
    list_inithead(&inst->link);
-   struct fp_alu_instr_packet *copy = CALLOC_STRUCT(fp_alu_instr_packet);
-   list_inithead(&copy->link);
    struct fp_alu_dst_operand g = {.index = index,
                                   .write_low_sub_reg = true,
                                   .write_high_sub_reg = true};
@@ -973,15 +971,22 @@ emit_load_scalar(struct grate_fp_shader *fp,
    }
    struct fp_alu_src_operand value = fp_tgsi_src(fp, &one_comp, 0, interp);
    value.absolute_value |= absolute;
-   copy->slots[0] = fp_alu_sMOV(g, value);
+   /* the interpolation already leaves a plain varying in its channel's row */
+   bool in_row = interp && index == (int)comp && !value.absolute_value &&
+                 !value.negate;
    if (interp) {
       inst->mfu_sched.num_instructions = 1;
       inst->mfu_sched.address = list_length(&fp->mfu_instructions);
       list_addtail(&interp->link, &fp->mfu_instructions);
    }
-   inst->alu_sched.address = list_length(&fp->alu_instructions);
-   inst->alu_sched.num_instructions = 1;
-   list_addtail(&copy->link, &fp->alu_instructions);
+   if (!in_row) {
+      struct fp_alu_instr_packet *copy = CALLOC_STRUCT(fp_alu_instr_packet);
+      list_inithead(&copy->link);
+      copy->slots[0] = fp_alu_sMOV(g, value);
+      inst->alu_sched.address = list_length(&fp->alu_instructions);
+      inst->alu_sched.num_instructions = 1;
+      list_addtail(&copy->link, &fp->alu_instructions);
+   }
    list_addtail(&inst->link, &fp->fp_instructions);
 }
 
@@ -1244,6 +1249,31 @@ retarget_sfu_operand(struct grate_fp_shader *fp,
    return true;
 }
 
+/* Whether the channel holds dot(v, v), which is never negative: RSQ needs no
+ * absolute value of it, and NVIDIA's compiler takes none. */
+static bool
+is_sum_of_squares(const struct grate_fp_shader *fp,
+                  const struct tgsi_src_register *src, unsigned comp)
+{
+   if (src->File != TGSI_FILE_TEMPORARY || src->Negate ||
+       !fp->current_instruction || !fp->code_start)
+      return false;
+
+   for (const struct tgsi_full_instruction *inst = fp->current_instruction;
+        inst-- > fp->code_start;) {
+      const struct tgsi_dst_register *dst = &inst->Dst[0].Register;
+      if (!inst->Instruction.NumDstRegs || dst->File != TGSI_FILE_TEMPORARY ||
+          dst->Index != src->Index || !(dst->WriteMask & (1 << comp)))
+         continue;
+      unsigned op = inst->Instruction.Opcode;
+      return (op == TGSI_OPCODE_DP2 || op == TGSI_OPCODE_DP3 ||
+              op == TGSI_OPCODE_DP4) &&
+             !memcmp(&inst->Src[0].Register, &inst->Src[1].Register,
+                     sizeof(inst->Src[0].Register));
+   }
+   return false;
+}
+
 /* RCP, RSQ, SQRT, LG2, EX2 and POW of computed scalars, the way NVIDIA's
  * compiler does them (decoded from its output for division, sqrt, rsqrt,
  * exp2, log2 and pow, see docs/grate-register-bug-handoff.md): the SFU op
@@ -1318,11 +1348,19 @@ emit_SFU(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
       return;
    }
 
+   /* a varying is interpolated into its channel's row: take that one for the
+    * SFU when it is free, as NVIDIA's compiler does */
+   if (src->File == TGSI_FILE_INPUT && !is_pow && !in_place &&
+       !fp->occupied[comp])
+      in_reg = comp;
+
    /* the operands go into rows */
    bool same_operand = is_pow && src_y->File == TGSI_FILE_TEMPORARY &&
                        src_y->Index == src->Index && src_y->SwizzleX == comp;
    if (same_operand || !retarget_sfu_operand(fp, src, comp, in_reg))
-      emit_load_scalar(fp, src, comp, in_reg, opcode == TGSI_OPCODE_RSQ);
+      emit_load_scalar(fp, src, comp, in_reg,
+                       opcode == TGSI_OPCODE_RSQ &&
+                          !is_sum_of_squares(fp, src, comp));
    if (is_pow && !retarget_sfu_operand(fp, src_y, src_y->SwizzleX, y_row))
       emit_load_scalar(fp, src_y, src_y->SwizzleX, y_row, false);
 
@@ -1477,9 +1515,10 @@ emit_DP(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
    /* the scratch must not take the register of an operand that a later step
     * still reads, even if this instruction reads it for the last time */
    memset(fp->reusable, 0, sizeof(fp->reusable));
-   /* each varying operand is copied into a temporary of its own (an
-    * interpolation overwrites the rows), and the running sum goes into
-    * another one */
+   /* Each of two varying operands is copied into a temporary of its own (the
+    * interpolation of one overwrites the rows of the other), and the running
+    * sum goes into another one. dot(v, v) needs no copy: every step
+    * interpolates the one channel it multiplies. */
    unsigned next_temp = fp->num_temporaries;
    struct tgsi_dst_register stage = {0};
    stage.File = TGSI_FILE_TEMPORARY;
@@ -1487,13 +1526,13 @@ emit_DP(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
                      : n == 3 ? TGSI_WRITEMASK_XYZ
                               : TGSI_WRITEMASK_XYZW;
    for (unsigned s = 0; s < 2; s++) {
-      if (!is_input[s] || (s == 1 && same_input))
+      if (!is_input[s] || same_input)
          continue;
       stage.Index = next_temp++;
       /* the first of two staged operands is alive while the second one is
        * interpolated, which overwrites R0-R3 */
       bool avoid_rows = fp->avoid_rows;
-      if (s == 0 && is_input[1] && !same_input)
+      if (s == 0 && is_input[1])
          fp->avoid_rows = true;
       emit_vALU(fp, &stage, false, &src[s], NULL, NULL, TGSI_OPCODE_MOV);
       fp->avoid_rows = avoid_rows;
@@ -1518,6 +1557,12 @@ emit_DP(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
    sum_src.SwizzleX = sum_src.SwizzleY = sum_src.SwizzleZ =
       sum_src.SwizzleW = TGSI_SWIZZLE_W;
 
+   /* without a copy, the interpolations of the later steps overwrite rows
+    * the running sum must not be in */
+   bool avoid_rows = fp->avoid_rows;
+   if (same_input)
+      fp->avoid_rows = true;
+
    for (unsigned k = 0; k < n; k++) {
       struct tgsi_src_register a = src[0];
       struct tgsi_src_register b = src[1];
@@ -1532,6 +1577,7 @@ emit_DP(struct grate_fp_shader *fp, const struct tgsi_full_instruction *tgsi)
       else
          emit_vALU(fp, &sum, false, &a, &b, &sum_src, TGSI_OPCODE_MAD);
    }
+   fp->avoid_rows = avoid_rows;
 }
 
 static void
@@ -2665,6 +2711,51 @@ lower_select_comparisons(struct util_dynarray *instructions)
    }
 }
 
+/* The colour store is a step of its own only when it must be. When the last
+ * instruction computes every stored channel component by component, it writes
+ * the output itself, like NVIDIA's programs do. Returns false when the store
+ * is still needed. */
+static bool
+store_from_last_instruction(struct util_dynarray *instructions,
+                            const struct grate_fp_output *output,
+                            int stored_temp, const unsigned *output_masks)
+{
+   if (output->mode != GRATE_FP_OUTPUT_SRC0 ||
+       !util_dynarray_num_elements(instructions, struct tgsi_full_instruction))
+      return false;
+
+   struct tgsi_full_instruction *last = util_dynarray_top_ptr(
+      instructions, struct tgsi_full_instruction);
+   switch (last->Instruction.Opcode) {
+   case TGSI_OPCODE_MOV:
+   case TGSI_OPCODE_ADD:
+   case TGSI_OPCODE_MUL:
+   case TGSI_OPCODE_MAD:
+      break;
+   default:
+      return false;
+   }
+
+   struct tgsi_dst_register *dst = &last->Dst[0].Register;
+   unsigned mask = output_masks[0];
+   if (dst->File != TGSI_FILE_TEMPORARY || dst->Index != stored_temp ||
+       dst->WriteMask != mask)
+      return false;
+
+   if (output->swap_rb) {
+      for (unsigned i = 0; i < last->Instruction.NumSrcRegs; i++) {
+         struct tgsi_src_register *src = &last->Src[i].Register;
+         set_src_swizzle(src, src->SwizzleZ, src->SwizzleY, src->SwizzleX,
+                         src->SwizzleW);
+      }
+      mask = (mask & 0xa) | (mask & 1) << 2 | (mask & 4) >> 2;
+   }
+   dst->File = TGSI_FILE_OUTPUT;
+   dst->Index = 0;
+   dst->WriteMask = mask;
+   return true;
+}
+
 void
 grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
                  const struct grate_fp_output *output, bool spilling,
@@ -3018,7 +3109,9 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       util_dynarray_fini(&instructions);
       return;
    }
-   if (stored_temp >= 0) {
+   if (stored_temp >= 0 &&
+       !store_from_last_instruction(&instructions, output, stored_temp,
+                                    output_masks)) {
       struct tgsi_full_instruction store = {0};
 
       store.Instruction.Opcode = TGSI_OPCODE_MOV;
@@ -3052,6 +3145,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
    count = sink_coord_producers(&instructions, count);
    code = instructions.data;
    count = eliminate_dead_code(code, count);
+   fp->code_start = code;
    fp->code_end = code + count;
    uint8_t (*live_after)[GRATE_FP_MAX_TEMPS] =
       calloc(count + 1, sizeof(*live_after));
@@ -3381,7 +3475,7 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
                 sizeof(fp->temp_src[0]));
    }
    fp->current_instruction = NULL;
-   fp->code_end = NULL;
+   fp->code_start = fp->code_end = NULL;
    free(clobber_after);
    free(clobber);
    free(live_after);

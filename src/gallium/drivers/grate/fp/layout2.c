@@ -2614,8 +2614,9 @@ l2_layout(struct grate_fp_shader *fp, uint64_t seq_signature, bool verbose,
          if (!sums && !s->num_sums)
             continue;
          /* nothing to re-interpolate and no fetch in R2/R3: the same
-          * program as the +detach candidate */
-         if (s->reinterp && !l2_reinterp_changes(s))
+          * program as the +detach candidate, unless copies were propagated,
+          * and then one group of those is enough (compile time) */
+         if (s->reinterp && (!s->prop || s->nodup) && !l2_reinterp_changes(s))
             continue;
          if (!l2_schedule(s)) {
             if (verbose)
