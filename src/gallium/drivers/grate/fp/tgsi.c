@@ -2711,6 +2711,51 @@ lower_select_comparisons(struct util_dynarray *instructions)
    }
 }
 
+/* The colour store is a step of its own only when it must be. When the last
+ * instruction computes every stored channel component by component, it writes
+ * the output itself, like NVIDIA's programs do. Returns false when the store
+ * is still needed. */
+static bool
+store_from_last_instruction(struct util_dynarray *instructions,
+                            const struct grate_fp_output *output,
+                            int stored_temp, const unsigned *output_masks)
+{
+   if (output->mode != GRATE_FP_OUTPUT_SRC0 ||
+       !util_dynarray_num_elements(instructions, struct tgsi_full_instruction))
+      return false;
+
+   struct tgsi_full_instruction *last = util_dynarray_top_ptr(
+      instructions, struct tgsi_full_instruction);
+   switch (last->Instruction.Opcode) {
+   case TGSI_OPCODE_MOV:
+   case TGSI_OPCODE_ADD:
+   case TGSI_OPCODE_MUL:
+   case TGSI_OPCODE_MAD:
+      break;
+   default:
+      return false;
+   }
+
+   struct tgsi_dst_register *dst = &last->Dst[0].Register;
+   unsigned mask = output_masks[0];
+   if (dst->File != TGSI_FILE_TEMPORARY || dst->Index != stored_temp ||
+       dst->WriteMask != mask)
+      return false;
+
+   if (output->swap_rb) {
+      for (unsigned i = 0; i < last->Instruction.NumSrcRegs; i++) {
+         struct tgsi_src_register *src = &last->Src[i].Register;
+         set_src_swizzle(src, src->SwizzleZ, src->SwizzleY, src->SwizzleX,
+                         src->SwizzleW);
+      }
+      mask = (mask & 0xa) | (mask & 1) << 2 | (mask & 4) >> 2;
+   }
+   dst->File = TGSI_FILE_OUTPUT;
+   dst->Index = 0;
+   dst->WriteMask = mask;
+   return true;
+}
+
 void
 grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
                  const struct grate_fp_output *output, bool spilling,
@@ -3064,7 +3109,9 @@ grate_tgsi_to_fp(struct grate_fp_shader *fp, struct tgsi_parse_context *tgsi,
       util_dynarray_fini(&instructions);
       return;
    }
-   if (stored_temp >= 0) {
+   if (stored_temp >= 0 &&
+       !store_from_last_instruction(&instructions, output, stored_temp,
+                                    output_masks)) {
       struct tgsi_full_instruction store = {0};
 
       store.Instruction.Opcode = TGSI_OPCODE_MOV;
