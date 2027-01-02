@@ -3201,6 +3201,60 @@ type_size(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+/* The late algebraic rules fuse an fadd with an fmul only when the whole
+ * fmul result goes into adds. A vectorized fmul can have channels that only
+ * one add reads next to channels read elsewhere: fuse those into that add,
+ * which repeats their multiply, like NVIDIA's compiler does.
+ */
+static bool
+ntt_fuse_mul_channels(nir_builder *b, nir_alu_instr *add, void *data)
+{
+   if (add->op != nir_op_fadd || nir_alu_instr_no_contract(add))
+      return false;
+
+   const unsigned num = add->def.num_components;
+
+   for (unsigned s = 0; s < 2; s++) {
+      nir_instr *instr = nir_def_instr(add->src[s].src.ssa);
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *mul = nir_instr_as_alu(instr);
+      if (mul->op != nir_op_fmul || nir_alu_instr_no_contract(mul))
+         continue;
+
+      const nir_component_mask_t mask = nir_alu_instr_src_read_mask(add, s);
+      bool shared = false;
+      nir_foreach_use_including_if(use, &mul->def) {
+         if (use == &add->src[s].src)
+            continue;
+         if (nir_src_is_if(use) || (nir_src_components_read(use) & mask)) {
+            shared = true;
+            break;
+         }
+      }
+      if (shared)
+         continue;
+
+      b->cursor = nir_before_instr(&add->instr);
+      b->fp_math_ctrl = add->fp_math_ctrl;
+
+      nir_alu_src x = mul->src[0], y = mul->src[1];
+      for (unsigned c = 0; c < num; c++) {
+         x.swizzle[c] = mul->src[0].swizzle[add->src[s].swizzle[c]];
+         y.swizzle[c] = mul->src[1].swizzle[add->src[s].swizzle[c]];
+      }
+
+      nir_def *fma = nir_fmad(b, nir_mov_alu(b, x, num),
+                              nir_mov_alu(b, y, num),
+                              nir_mov_alu(b, add->src[1 - s], num));
+      nir_def_replace(&add->def, fma);
+      return true;
+   }
+
+   return false;
+}
+
 /* Allow vectorizing of ALU instructions, but avoid vectorizing past what we
  * can handle for 64-bit values in TGSI.
  */
@@ -3965,6 +4019,19 @@ const void *nir_to_tgsi_options(struct nir_shader *s,
          NIR_PASS(_, s, nir_opt_cse);
       }
    } while (progress);
+
+   if (s->options->float_mul_add32 & nir_float_muladd_support_has_fmad) {
+      progress = false;
+      NIR_PASS(progress, s, nir_shader_alu_pass, ntt_fuse_mul_channels,
+               nir_metadata_control_flow, NULL);
+      if (progress) {
+         NIR_PASS(_, s, nir_opt_copy_prop);
+         NIR_PASS(_, s, nir_opt_dce);
+         NIR_PASS(_, s, nir_opt_shrink_vectors, false);
+         NIR_PASS(_, s, nir_opt_copy_prop);
+         NIR_PASS(_, s, nir_opt_dce);
+      }
+   }
 
    NIR_PASS(_, s, nir_opt_combine_barriers, NULL, NULL);
 
